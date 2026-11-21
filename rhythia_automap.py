@@ -34,7 +34,6 @@ AUDIO_BLOCK_FRAMES = 4096
 
 
 def read_audio_blocks(source) -> tuple[np.ndarray, int]:
-    """Bound each libsndfile request, including when source is BytesIO."""
     with sf.SoundFile(source, mode='r') as stream:
         sr, channels = stream.samplerate, stream.channels
         blocks = []
@@ -150,7 +149,10 @@ PROFILES = [
     dict(nps=36., speed=70,  jump=2.8,  onset=.25, sub=8, stream=8,  burst=8,  jw=0.80, section=8,  name='Master'),
     dict(nps=48., speed=110, jump=2.85, onset=.18, sub=8, stream=8,  burst=16, jw=1.0,  section=8,  name='Omega'),
 ]
-STYLES = ('auto', 'flow', 'stream', 'jump', 'chaos')
+STYLES = (
+    'auto', 'flow', 'stream', 'jump', 'chaos',
+    'alternating', 'staircase', 'wave', 'burst', 'syncopated', 'mixed'
+)
 
 
 def profile_at(difficulty: float) -> dict:
@@ -190,6 +192,19 @@ def settings(difficulty: float, density: float, max_nps: float | None, style: st
                    speed=max(cfg['speed'], 28.), section=min(cfg['section'], 8))
     elif style == 'chaos':
         cfg.update(jump_weight=0., section=1)
+    elif style == 'alternating':
+        cfg.update(jump_weight=0., subdivisions=max(1, cfg['subdivisions']), section=8)
+    elif style in ('staircase', 'wave'):
+        cfg.update(jump_weight=0., max_jump=min(cfg['max_jump'], 1.8), section=12)
+    elif style == 'burst':
+        cfg.update(jump_weight=.25, subdivisions=max(2, cfg['subdivisions']),
+                   stream_subdivisions=max(4, cfg['stream_subdivisions']),
+                   burst_subdivisions=max(8, cfg['burst_subdivisions']), section=8)
+    elif style == 'syncopated':
+        cfg.update(jump_weight=0., subdivisions=max(4, cfg['subdivisions']),
+                   stream_subdivisions=0, section=12)
+    elif style in ('mixed', 'auto'):
+        cfg.update(section=min(cfg['section'], 12))
     return cfg
 
 
@@ -273,51 +288,86 @@ def adjacent_pairs() -> list[str]:
             if max(abs(KEYS[a][0]-KEYS[b][0]), abs(KEYS[a][1]-KEYS[b][1])) <= 1]
 
 
+def pattern_bank(style: str, difficulty: float, rng: np.random.Generator) -> list[str]:
+    """Short playable cursor patterns. Each character is one of the 3x3 keys."""
+    smooth = ['ASDW', 'QWEDCXZA', 'EDCXZ', 'EWSXZ', 'AZXCD', 'QWEDSA',
+              'QWE', 'EWQ', 'ASD', 'DSA', 'ZXC', 'CXZ', 'QAZ', 'EDW',
+              'WSX', 'QWED', 'DSAX', 'WASX', 'ESZX', 'QAZX', 'WEDC',
+              'ASZX', 'QWASDZXC', 'ZXCVASD']
+    streams = ['QWQW', 'WEWE', 'ASAS', 'SDSD', 'ZXZX', 'XCXC',
+               'QWEW', 'ASDS', 'ZXCX', 'QWED', 'EDCX', 'ASDZ',
+               'QWAS', 'WEDC', 'EDSA', 'QAZA', 'WSXS']
+    jumps = ['QCEZ', 'QECZ', 'ZWCAEXQD', 'ZQXWCE', 'QWEDCXZA',
+             'QXC', 'ZQE', 'CXQ', 'EZA', 'QDC', 'EXZ', 'AZE',
+             'QSC', 'WZX', 'QAC', 'ZEC', 'QXEZ', 'CQA']
+    staircase = ['QAW', 'WSE', 'EDX', 'ASZ', 'QWED', 'ASDZ',
+                 'QAZ', 'WSX', 'EDC', 'ZXCV', 'QWASDZXC']
+    waves = ['QWEASDZXC', 'ZXCVASDQWE', 'QAZWSXEDC',
+             'QWEDCXZA', 'AZXCDSEWQ', 'ASDQWEZX']
+    syncopated = ['QWQEDW', 'ASDSZX', 'QAZWEDC', 'WQESDXC',
+                  'AZQXWEDC', 'EDWQASZX', 'QWASQEDC']
+    if style == 'flow': return smooth
+    if style == 'stream': return streams
+    if style == 'jump': return jumps
+    if style == 'alternating':
+        return ['QEQE', 'WSWS', 'ADAD', 'ZXZX', 'QAZQAZ', 'WDXWDX',
+                'QXQX', 'EZEZ', 'ASAS', 'DCDC']
+    if style == 'staircase': return staircase
+    if style == 'wave': return waves
+    if style == 'burst': return streams + ['QWEDCXZA', 'ASDZXC', 'QAZWSXEDC']
+    if style == 'syncopated': return syncopated
+    if style == 'chaos': return smooth + streams + jumps
+    if style == 'mixed': return smooth + streams + jumps + staircase + waves + syncopated
+    families = [smooth, streams, staircase, waves, syncopated]
+    if difficulty >= 6: families.append(jumps)
+    return families[int(rng.integers(len(families)))]
+
+
 def place_notes(times: list[int], cfg: dict, seed: int) -> list[dict]:
     rng = np.random.default_rng(seed)
     style = cfg.get('style', 'auto')
-    motifs = ['ASDW', 'QWEDCXZA', 'EDCXZ', 'EWSXZ', 'AZXCD', 'QWEDSA',
-              'QWE', 'EWQ', 'ASD', 'DSA', 'ZXC', 'CXZ', 'QAZ', 'EDW', 'WSX',
-              'QWED', 'DSAX', 'WASX', 'ESZX']
-    motifs += [p*4 for p in adjacent_pairs() if rng.random() < .6]
-    hard_motifs = ['QCZE', 'QCEZ', 'QECZ', 'ZWCAEXQD', 'ZQXWCE',
-                   'QSESWSCSZSAS', 'QWEDCXZA', 'QXC', 'ZQE', 'CXQ', 'EZA',
-                   'QDC', 'EXZ', 'AZE', 'QSC', 'WZX', 'QAC', 'ZEC']
     cells = np.array(list(KEYS.values()), dtype=float)
-    prev = np.array([1.,1.]); velocity = np.zeros(2)
+    prev = np.array([1., 1.])
+    velocity = np.zeros(2)
     motif: list[np.ndarray] = []
-    section = max(1, int(cfg.get('section', 16)))
+    section = max(4, int(cfg.get('section', 16)))
     out = []
-    for i,ms in enumerate(times):
+    previous_pattern = ''
+    for i, ms in enumerate(times):
         if not motif or i % section == 0:
-            jw = cfg.get('jump_weight', 0)
-            pool = hard_motifs if jw > 0 and rng.random() < .25+.65*jw else motifs
-            motif = [np.array(KEYS[k],dtype=float) for k in pool[int(rng.integers(len(pool)))]]
+            pool = pattern_bank(style, cfg['difficulty'], rng)
+            choices = [item for item in pool if item != previous_pattern] or pool
+            pattern = choices[int(rng.integers(len(choices)))]
+            previous_pattern = pattern
+            motif = [np.array(KEYS[k], dtype=float) for k in pattern if k in KEYS]
             turns, mirror = int(rng.integers(4)), bool(rng.integers(2))
-            for j,p in enumerate(motif):
-                p = p - 1
-                if mirror: p[0] = -p[0]
-                for _ in range(turns): p = np.array([-p[1],p[0]])
-                motif[j] = p + 1
-            start = int(np.argmin([np.linalg.norm(p-prev) for p in motif]))
+            for j, point in enumerate(motif):
+                point = point - 1
+                if mirror: point[0] = -point[0]
+                for _ in range(turns): point = np.array([-point[1], point[0]])
+                motif[j] = point + 1
+            start = int(np.argmin([np.linalg.norm(point - prev) for point in motif]))
             motif = motif[start:] + motif[:start]
         target = motif[i % len(motif)]
-        dt = (ms-times[i-1])/1000 if i else 1.
-        limit = min(cfg['max_jump'], cfg['speed']*dt)
-        dist = np.linalg.norm(cells-prev,axis=1)
-        allowed = np.where(dist <= limit+1e-8)[0]
-        if style == 'chaos' and len(allowed):
+        dt = (ms - times[i - 1]) / 1000 if i else 1.
+        limit = min(cfg['max_jump'], cfg['speed'] * dt)
+        dist = np.linalg.norm(cells - prev, axis=1)
+        allowed = np.where(dist <= limit + 1e-8)[0]
+        if not len(allowed): allowed = np.array([int(np.argmin(dist))])
+        if style == 'chaos':
             idx = int(allowed[rng.integers(len(allowed))])
         else:
-            cost = np.linalg.norm(cells-target,axis=1) + .10*np.linalg.norm((cells-prev)-velocity,axis=1)
-            if style == 'flow':
-                cost = cost + .30*dist
-            if len(allowed)>1:
-                cost[dist < .1] += .8
+            cost = np.linalg.norm(cells - target, axis=1)
+            cost += .10 * np.linalg.norm((cells - prev) - velocity, axis=1)
+            if style in ('flow', 'wave'): cost += .30 * dist
+            elif style in ('jump', 'burst'): cost -= .12 * dist
+            elif style == 'alternating': cost += .25 * dist
+            if len(allowed) > 1: cost[dist < .1] += .8
             idx = int(allowed[np.argmin(cost[allowed])])
         pos = cells[idx]
         out.append(dict(Time=int(ms), X=int(pos[0]), Y=int(pos[1])))
-        velocity = pos-prev; prev = pos.copy()
+        velocity = pos - prev
+        prev = pos.copy()
     return out
 
 

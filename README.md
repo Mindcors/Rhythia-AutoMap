@@ -37,7 +37,7 @@ python rhythia_automap.py song.mp3 -d 8 --bpm 174 --preview --overwrite
 ```
 
 - `-d, --difficulty` — 1..10 (see table below)
-- `--style` — pattern style: `auto` (default), `flow`, `stream`, `jump`, `chaos`
+- `--style` — pattern style: `auto` (default), `flow`, `stream`, `jump`, `chaos`, `alternating`, `staircase`, `wave`, `burst`, `syncopated`, `mixed`
 - `--bpm`, `--beat-offset-ms` — override automatic beat tracking
 - `--offset-ms` — shift notes in time
 - `--density`, `--max-nps` — control note frequency
@@ -68,11 +68,17 @@ Levels 9–10 are intentionally extreme and may be unplayable for most people.
 
 `--style` reshapes patterns without changing the difficulty scale:
 
-- `auto` — default; jump-pattern ratio follows the difficulty profile
-- `flow` — smooth and readable: adjacent movement only, no streams, no jumps
-- `stream` — dense, evenly-spaced note trains at a comfortable jump range
-- `jump` — long deliberate jumps everywhere, short pattern sections
-- `chaos` — no motifs at all; every note is an independent random cell
+- `auto` — changes pattern family from section to section; mixes smooth lines, streams, waves, staircases and (at higher difficulties) jumps
+- `flow` — smooth and readable, favoring nearby cursor movement
+- `stream` — repeated adjacent-key runs and dense note trains
+- `jump` — wide cursor movement and more demanding patterns
+- `alternating` — back-and-forth patterns between lanes and corners
+- `staircase` — ascending and descending runs across neighboring keys
+- `wave` — longer sweeping patterns that travel across the grid
+- `burst` — stream sections mixed with short high-density bursts
+- `syncopated` — irregular, off-beat-friendly motifs and varied phrase shapes
+- `mixed` — broad mix of all pattern families, independent of difficulty
+- `chaos` — unconstrained random cell selection, still respecting movement limits
 
 Example: an easy-but-jumpy map — `python rhythia_automap.py song.mp3 -d 3 --style jump`
 
