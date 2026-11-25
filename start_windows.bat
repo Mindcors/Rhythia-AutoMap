@@ -22,16 +22,16 @@ set /p "SONG=Audio file path (you can drag a file here): "
 set "SONG=%SONG:"=%"
 echo.
 echo   Difficulty table (generator scale, NOT official stars):
-echo     1 Warmup   - very sparse notes, tiny steps
+echo     1 Beginner - very sparse notes, tiny steps
 echo     2 Easy     - beats only, short sweeps
-echo     3 Casual   - first off-beats, small shapes
-echo     4 Standard - steady beat map, wider shapes
-echo     5 Advanced - regular 8ths, longer motifs
-echo     6 Intense  - 16th grid, faster cursor, bigger jumps
-echo     7 Expert   - streams begin, jump patterns
-echo     8 Extreme  - dense streams, burst sections
-echo     9 Master   - 32nd grid, very dense streams
-echo    10 Omega    - maximum everything, jump spam
+echo     3 Easy Plus - first off-beats, small steps
+echo     4 Normal   - steady beat map, wider movement
+echo     5 Normal Plus - regular 8ths, accent-driven movement
+echo     6 Hard     - 16th grid, faster cursor, occasional jumps
+echo     7 Hard Plus - faster streams, sharper turns
+echo     8 Very Hard - dense streams, occasional bursts
+echo     9 Expert   - 32nd grid, very dense streams
+echo    10 Extreme  - maximum timing density and movement
 echo.
 set /p "DIFF=Difficulty 1-10: "
 if "%DIFF%"=="" set "DIFF=5"

@@ -37,7 +37,7 @@ python rhythia_automap.py song.mp3 -d 8 --bpm 174 --preview --overwrite
 ```
 
 - `-d, --difficulty` — 1..10 (see table below)
-- `--style` — pattern style: `auto` (default), `flow`, `stream`, `jump`, `chaos`, `alternating`, `staircase`, `wave`, `burst`, `syncopated`, `mixed`
+- `--style` — procedural cursor steering: `auto` (default), `flow`, `stream`, `jump`, `chaos`, `alternating`, `staircase`, `wave`, `burst`, `syncopated`, `mixed`
 - `--bpm`, `--beat-offset-ms` — override automatic beat tracking
 - `--offset-ms` — shift notes in time
 - `--density`, `--max-nps` — control note frequency
@@ -51,34 +51,36 @@ jump range, and rhythmic grid. Fractional values (e.g. `6.5`) blend two levels.
 
 | Level | Name | Feel |
 |-------|----------|--------------------------------------------------------------|
-| 1 | Warmup | Very sparse notes on the main beats, tiny steps, long repeated patterns |
+| 1 | Beginner | Very sparse notes on the main beats, tiny steps |
 | 2 | Easy | Beats only, short sweeps, comfortable pace |
-| 3 | Casual | First off-beats, two-note subdivisions, small shapes |
-| 4 | Standard | Steady beat map with occasional 8th notes, wider shapes |
-| 5 | Advanced | Regular 8ths, longer motifs, occasional jumps |
-| 6 | Intense | 16th-note grid unlocked, faster cursor, bigger jumps mixed in |
-| 7 | Expert | Streams begin, jump patterns appear, sections change every 12 notes |
-| 8 | Extreme | Dense streams, burst sections, fast cursor, heavy jump usage |
-| 9 | Master | 32nd-note grid, very dense streams, near-constant movement |
-| 10 | Omega | Maximum everything: 48 NPS cap, 110 cells/sec cursor, jump spam |
+| 3 | Easy Plus | First off-beats, two-note subdivisions, small steps |
+| 4 | Normal | Steady beat map with occasional 8th notes and wider movement |
+| 5 | Normal Plus | Regular 8ths and larger movement on stronger accents |
+| 6 | Hard | 16th-note grid unlocked, faster cursor, occasional jumps |
+| 7 | Hard Plus | Faster streams, sharper turns, and wider moves on strong accents |
+| 8 | Very Hard | Dense streams, occasional bursts, and faster cursor movement |
+| 9 | Expert | 32nd-note grid, very dense streams, and larger accent-driven moves |
+| 10 | Extreme | Maximum timing density and movement range; extreme and often unplayable |
 
 Levels 9–10 are intentionally extreme and may be unplayable for most people.
 
 ### Styles
 
-`--style` reshapes patterns without changing the difficulty scale:
+`--style` changes procedural cursor steering without changing the difficulty scale.
+The generator does not use preset note sequences; movement responds to detected
+onsets, beat position, and audio energy while respecting speed and jump limits.
 
-- `auto` — changes pattern family from section to section; mixes smooth lines, streams, waves, staircases and (at higher difficulties) jumps
-- `flow` — smooth and readable, favoring nearby cursor movement
-- `stream` — repeated adjacent-key runs and dense note trains
-- `jump` — wide cursor movement and more demanding patterns
-- `alternating` — back-and-forth patterns between lanes and corners
-- `staircase` — ascending and descending runs across neighboring keys
-- `wave` — longer sweeping patterns that travel across the grid
-- `burst` — stream sections mixed with short high-density bursts
-- `syncopated` — irregular, off-beat-friendly motifs and varied phrase shapes
-- `mixed` — broad mix of all pattern families, independent of difficulty
-- `chaos` — unconstrained random cell selection, still respecting movement limits
+- `auto` — smooth procedural motion, with wider turns as difficulty and energy rise
+- `flow` — smoother motion and smaller steps
+- `stream` — denser timing with smooth cursor motion
+- `jump` — wider turns and moves on stronger musical accents
+- `alternating` — procedural changes in turning direction
+- `staircase` — gradual directional drift with movement limits
+- `wave` — curved motion steered by changes in sound energy
+- `burst` — denser timing with stronger accent-driven movement
+- `syncopated` — steering that reacts to off-beat note timing
+- `mixed` — energy-driven motion with broader turns at higher difficulties
+- `chaos` — seeded random movement, still respecting movement limits
 
 Example: an easy-but-jumpy map — `python rhythia_automap.py song.mp3 -d 3 --style jump`
 

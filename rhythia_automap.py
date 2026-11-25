@@ -138,16 +138,16 @@ def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None) -> d
 
 
 PROFILES = [
-    dict(nps=1.5, speed=3,   jump=0.9,  onset=.85, sub=1, stream=0,  burst=0,  jw=0.0,  section=32, name='Warmup'),
-    dict(nps=2.5, speed=5,   jump=1.0,  onset=.78, sub=1, stream=0,  burst=0,  jw=0.0,  section=32, name='Easy'),
-    dict(nps=4.0, speed=7,   jump=1.2,  onset=.70, sub=2, stream=0,  burst=0,  jw=0.05, section=24, name='Casual'),
-    dict(nps=6.0, speed=10,  jump=1.4,  onset=.62, sub=2, stream=0,  burst=0,  jw=0.10, section=24, name='Standard'),
-    dict(nps=8.7, speed=14,  jump=1.7,  onset=.55, sub=2, stream=0,  burst=0,  jw=0.15, section=16, name='Advanced'),
-    dict(nps=12., speed=20,  jump=2.0,  onset=.48, sub=4, stream=0,  burst=0,  jw=0.25, section=16, name='Intense'),
-    dict(nps=16., speed=28,  jump=2.4,  onset=.40, sub=4, stream=4,  burst=0,  jw=0.40, section=12, name='Expert'),
-    dict(nps=24., speed=44,  jump=2.6,  onset=.32, sub=4, stream=4,  burst=8,  jw=0.60, section=12, name='Extreme'),
-    dict(nps=36., speed=70,  jump=2.8,  onset=.25, sub=8, stream=8,  burst=8,  jw=0.80, section=8,  name='Master'),
-    dict(nps=48., speed=110, jump=2.85, onset=.18, sub=8, stream=8,  burst=16, jw=1.0,  section=8,  name='Omega'),
+    dict(nps=1.5, speed=3,   jump=0.9,  onset=.85, sub=1, stream=0,  burst=0,  jw=0.0, name='Beginner'),
+    dict(nps=2.5, speed=5,   jump=1.0,  onset=.78, sub=1, stream=0,  burst=0,  jw=0.0, name='Easy'),
+    dict(nps=4.0, speed=7,   jump=1.2,  onset=.70, sub=2, stream=0,  burst=0,  jw=0.05, name='Easy Plus'),
+    dict(nps=6.0, speed=10,  jump=1.4,  onset=.62, sub=2, stream=0,  burst=0,  jw=0.10, name='Normal'),
+    dict(nps=8.7, speed=14,  jump=1.7,  onset=.55, sub=2, stream=0,  burst=0,  jw=0.15, name='Normal Plus'),
+    dict(nps=12., speed=20,  jump=2.0,  onset=.48, sub=4, stream=0,  burst=0,  jw=0.25, name='Hard'),
+    dict(nps=16., speed=28,  jump=2.4,  onset=.40, sub=4, stream=4,  burst=0,  jw=0.40, name='Hard Plus'),
+    dict(nps=24., speed=44,  jump=2.6,  onset=.32, sub=4, stream=4,  burst=8,  jw=0.60, name='Very Hard'),
+    dict(nps=36., speed=70,  jump=2.8,  onset=.25, sub=8, stream=8,  burst=8,  jw=0.80, name='Expert'),
+    dict(nps=48., speed=110, jump=2.85, onset=.18, sub=8, stream=8,  burst=16, jw=1.0, name='Extreme'),
 ]
 STYLES = (
     'auto', 'flow', 'stream', 'jump', 'chaos',
@@ -179,7 +179,7 @@ def settings(difficulty: float, density: float, max_nps: float | None, style: st
         subdivisions=max(1, int(round(p['sub']))),
         stream_subdivisions=int(p['stream']),
         burst_subdivisions=int(p['burst']),
-        jump_weight=p['jw'], section=max(1, int(p['section'])), name=p['name'])
+        jump_weight=p['jw'], name=p['name'])
     if style == 'flow':
         cfg.update(jump_weight=0., stream_subdivisions=0, burst_subdivisions=0,
                    subdivisions=min(cfg['subdivisions'], 2), max_jump=min(cfg['max_jump'], 1.5))
@@ -189,22 +189,20 @@ def settings(difficulty: float, density: float, max_nps: float | None, style: st
                    speed=max(cfg['speed'], 24.))
     elif style == 'jump':
         cfg.update(jump_weight=1., max_jump=max(cfg['max_jump'], 2.2),
-                   speed=max(cfg['speed'], 28.), section=min(cfg['section'], 8))
+                   speed=max(cfg['speed'], 28.))
     elif style == 'chaos':
-        cfg.update(jump_weight=0., section=1)
+        cfg.update(jump_weight=0.)
     elif style == 'alternating':
-        cfg.update(jump_weight=0., subdivisions=max(1, cfg['subdivisions']), section=8)
+        cfg.update(jump_weight=0., subdivisions=max(1, cfg['subdivisions']))
     elif style in ('staircase', 'wave'):
-        cfg.update(jump_weight=0., max_jump=min(cfg['max_jump'], 1.8), section=12)
+        cfg.update(jump_weight=0., max_jump=min(cfg['max_jump'], 1.8))
     elif style == 'burst':
         cfg.update(jump_weight=.25, subdivisions=max(2, cfg['subdivisions']),
                    stream_subdivisions=max(4, cfg['stream_subdivisions']),
-                   burst_subdivisions=max(8, cfg['burst_subdivisions']), section=8)
+                   burst_subdivisions=max(8, cfg['burst_subdivisions']))
     elif style == 'syncopated':
         cfg.update(jump_weight=0., subdivisions=max(4, cfg['subdivisions']),
-                   stream_subdivisions=0, section=12)
-    elif style in ('mixed', 'auto'):
-        cfg.update(section=min(cfg['section'], 12))
+                   stream_subdivisions=0)
     return cfg
 
 
@@ -217,6 +215,14 @@ def select_times(a: dict, cfg: dict, shift_ms: float) -> list[int]:
     def strength(t: float) -> float:
         i = int(round(t * SR / HOP))
         return float(env[max(0,i-2):min(len(env),i+3)].max(initial=0))
+    onsets = np.asarray(a['onsets'], dtype=float)
+    def onset_match(t: float, tolerance: float) -> float:
+        if not len(onsets): return 0.
+        i = int(np.searchsorted(onsets, t))
+        nearby = onsets[max(0,i-1):min(len(onsets),i+2)]
+        if not len(nearby): return 0.
+        distance = float(np.min(np.abs(nearby-t)))
+        return strength(t) * max(0., 1 - distance / max(tolerance, 1e-6))
     beats = a['beats']
     grid = []
     for i in range(len(beats)-1):
@@ -254,8 +260,10 @@ def select_times(a: dict, cfg: dict, shift_ms: float) -> list[int]:
             if cfg['density']<.8: subdivision=max(1,subdivision//2)
             for j in range(subdivision):
                 t=left+period*j/subdivision
-                add(t, 1.45 + .30*min(strength(t),3) + (.15 if subdivision>base_subdiv else 0))
-    for t in a['onsets']:
+                hit = onset_match(t, min(.065, period*.16))
+                add(t, .90 + .20*min(strength(t),3) + .65*min(hit,3)
+                    + (.15 if subdivision>base_subdiv else 0))
+    for t in onsets:
         s = strength(float(t))
         if s < cfg['onset_threshold']:
             continue
@@ -288,85 +296,82 @@ def adjacent_pairs() -> list[str]:
             if max(abs(KEYS[a][0]-KEYS[b][0]), abs(KEYS[a][1]-KEYS[b][1])) <= 1]
 
 
-def pattern_bank(style: str, difficulty: float, rng: np.random.Generator) -> list[str]:
-    """Short playable cursor patterns. Each character is one of the 3x3 keys."""
-    smooth = ['ASDW', 'QWEDCXZA', 'EDCXZ', 'EWSXZ', 'AZXCD', 'QWEDSA',
-              'QWE', 'EWQ', 'ASD', 'DSA', 'ZXC', 'CXZ', 'QAZ', 'EDW',
-              'WSX', 'QWED', 'DSAX', 'WASX', 'ESZX', 'QAZX', 'WEDC',
-              'ASZX', 'QWASDZXC', 'ZXCVASD']
-    streams = ['QWQW', 'WEWE', 'ASAS', 'SDSD', 'ZXZX', 'XCXC',
-               'QWEW', 'ASDS', 'ZXCX', 'QWED', 'EDCX', 'ASDZ',
-               'QWAS', 'WEDC', 'EDSA', 'QAZA', 'WSXS']
-    jumps = ['QCEZ', 'QECZ', 'ZWCAEXQD', 'ZQXWCE', 'QWEDCXZA',
-             'QXC', 'ZQE', 'CXQ', 'EZA', 'QDC', 'EXZ', 'AZE',
-             'QSC', 'WZX', 'QAC', 'ZEC', 'QXEZ', 'CQA']
-    staircase = ['QAW', 'WSE', 'EDX', 'ASZ', 'QWED', 'ASDZ',
-                 'QAZ', 'WSX', 'EDC', 'ZXCV', 'QWASDZXC']
-    waves = ['QWEASDZXC', 'ZXCVASDQWE', 'QAZWSXEDC',
-             'QWEDCXZA', 'AZXCDSEWQ', 'ASDQWEZX']
-    syncopated = ['QWQEDW', 'ASDSZX', 'QAZWEDC', 'WQESDXC',
-                  'AZQXWEDC', 'EDWQASZX', 'QWASQEDC']
-    if style == 'flow': return smooth
-    if style == 'stream': return streams
-    if style == 'jump': return jumps
-    if style == 'alternating':
-        return ['QEQE', 'WSWS', 'ADAD', 'ZXZX', 'QAZQAZ', 'WDXWDX',
-                'QXQX', 'EZEZ', 'ASAS', 'DCDC']
-    if style == 'staircase': return staircase
-    if style == 'wave': return waves
-    if style == 'burst': return streams + ['QWEDCXZA', 'ASDZXC', 'QAZWSXEDC']
-    if style == 'syncopated': return syncopated
-    if style == 'chaos': return smooth + streams + jumps
-    if style == 'mixed': return smooth + streams + jumps + staircase + waves + syncopated
-    families = [smooth, streams, staircase, waves, syncopated]
-    if difficulty >= 6: families.append(jumps)
-    return families[int(rng.integers(len(families)))]
-
-
-def place_notes(times: list[int], cfg: dict, seed: int) -> list[dict]:
+def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = None) -> list[dict]:
     rng = np.random.default_rng(seed)
     style = cfg.get('style', 'auto')
     cells = np.array(list(KEYS.values()), dtype=float)
     prev = np.array([1., 1.])
-    velocity = np.zeros(2)
-    motif: list[np.ndarray] = []
-    section = max(4, int(cfg.get('section', 16)))
+    heading = np.array([1., 0.])
+    heading /= np.linalg.norm(heading)
+    beats = np.asarray((analysis or {}).get('beats', []), dtype=float)
+    env = np.asarray((analysis or {}).get('env', []), dtype=float)
+    rms = np.asarray((analysis or {}).get('rms', []), dtype=float)
+    frame_times = np.asarray((analysis or {}).get('frame_times', []), dtype=float)
+    env_scale = max(float(np.percentile(env, 90)) if len(env) else 0, 1e-6)
+    rms_scale = max(float(np.percentile(rms, 85)) if len(rms) else 0, 1e-6)
     out = []
-    previous_pattern = ''
     for i, ms in enumerate(times):
-        if not motif or i % section == 0:
-            pool = pattern_bank(style, cfg['difficulty'], rng)
-            choices = [item for item in pool if item != previous_pattern] or pool
-            pattern = choices[int(rng.integers(len(choices)))]
-            previous_pattern = pattern
-            motif = [np.array(KEYS[k], dtype=float) for k in pattern if k in KEYS]
-            turns, mirror = int(rng.integers(4)), bool(rng.integers(2))
-            for j, point in enumerate(motif):
-                point = point - 1
-                if mirror: point[0] = -point[0]
-                for _ in range(turns): point = np.array([-point[1], point[0]])
-                motif[j] = point + 1
-            start = int(np.argmin([np.linalg.norm(point - prev) for point in motif]))
-            motif = motif[start:] + motif[:start]
-        target = motif[i % len(motif)]
+        t = ms / 1000
         dt = (ms - times[i - 1]) / 1000 if i else 1.
         limit = min(cfg['max_jump'], cfg['speed'] * dt)
         dist = np.linalg.norm(cells - prev, axis=1)
         allowed = np.where(dist <= limit + 1e-8)[0]
         if not len(allowed): allowed = np.array([int(np.argmin(dist))])
+
+        frame = int(np.searchsorted(frame_times, t)) if len(frame_times) else 0
+        env_value = float(env[min(frame, len(env)-1)]) if len(env) else 0.
+        rms_value = float(rms[min(frame, len(rms)-1)]) if len(rms) else 0.
+        onset_energy = float(np.clip(env_value / env_scale, 0, 1.5))
+        loudness = float(np.clip(rms_value / rms_scale, 0, 1.5))
+        beat_index = int(np.argmin(np.abs(beats - t))) if len(beats) else 0
+        beat_distance = abs(float(beats[beat_index]) - t) if len(beats) else 1.
+        beat_period = float(np.median(np.diff(beats))) if len(beats) > 1 else .5
+        on_beat = float(np.clip(1 - beat_distance / max(beat_period * .22, .035), 0, 1))
+        downbeat = float(beat_index % 4 == 0) * on_beat
+        energy = float(np.clip(.48 * onset_energy + .32 * loudness + .14 * on_beat + .06 * downbeat, 0, 1))
+
+        turn = rng.normal(0, .16 + .38 * energy)
+        if onset_energy > .70:
+            turn += float(rng.choice((-1, 1))) * (.25 + .65 * min(onset_energy, 1))
+        if style in ('flow', 'stream'):
+            turn *= .55
+        elif style in ('jump', 'burst'):
+            turn *= 1.35
+        elif style == 'alternating':
+            turn += float(rng.choice((-1, 1))) * (.18 + .48 * energy)
+        elif style == 'staircase':
+            turn += .32 if heading[0] * heading[1] >= 0 else -.32
+        elif style == 'wave':
+            turn += .42 * (onset_energy - loudness)
+        elif style == 'chaos':
+            turn = float(rng.uniform(-math.pi, math.pi))
+        elif style == 'syncopated':
+            turn += (.65 if on_beat < .35 else -.25) * (1 if onset_energy >= loudness else -1)
+        elif style in ('auto', 'mixed') and cfg['difficulty'] >= 7:
+            turn *= 1 + .35 * energy
+        angle = math.atan2(heading[1], heading[0]) + turn
+        heading = np.array([math.cos(angle), math.sin(angle)])
+
+        movement = .25 + energy * (.35 + cfg['jump_weight'] * cfg['max_jump'] * .75)
+        if style in ('flow', 'stream'):
+            movement *= .8
+        elif style in ('jump', 'burst'):
+            movement *= 1.25
+        desired_step = min(limit, movement)
+        target = np.clip(prev + heading * desired_step, 0, 2)
+
         if style == 'chaos':
             idx = int(allowed[rng.integers(len(allowed))])
         else:
             cost = np.linalg.norm(cells - target, axis=1)
-            cost += .10 * np.linalg.norm((cells - prev) - velocity, axis=1)
-            if style in ('flow', 'wave'): cost += .30 * dist
-            elif style in ('jump', 'burst'): cost -= .12 * dist
-            elif style == 'alternating': cost += .25 * dist
-            if len(allowed) > 1: cost[dist < .1] += .8
+            cost += .35 * np.abs(dist - desired_step)
+            if len(allowed) > 1:
+                cost[dist < .1] += .55 + .45 * (1 - energy)
+            if style in ('flow', 'wave', 'stream'):
+                cost += .12 * np.abs(np.cross(heading, cells - prev))
             idx = int(allowed[np.argmin(cost[allowed])])
         pos = cells[idx]
         out.append(dict(Time=int(ms), X=int(pos[0]), Y=int(pos[1])))
-        velocity = pos - prev
         prev = pos.copy()
     return out
 
@@ -451,9 +456,9 @@ def preview_audio(y: np.ndarray, notes: list[dict], path: Path) -> None:
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description='Audio -> Rhythia RHM / SSPM / SSQE text. Local/offline; difficulty is NOT official stars.')
     p.add_argument('audio',type=Path,help='MP3, OGG, WAV, FLAC; FFmpeg enables M4A/AAC etc.')
-    p.add_argument('--difficulty','-d',type=float,default=5,help='Generator scale 1..10 (Warmup..Omega); 9-10 = extreme streams and jumps, NOT official stars')
-    p.add_argument('--style',choices=STYLES,default='auto',help='Pattern style: auto (per difficulty), flow (smooth), stream (dense), jump (large jumps), chaos (random)')
-    p.add_argument('--out','-o',type=Path,help='Output directory; default: <script_dir>/maps/<song_name>')
+    p.add_argument('--difficulty','-d',type=float,default=5,help='Generator scale 1..10 (Beginner..Extreme); 9-10 = extreme streams and jumps, NOT official stars')
+    p.add_argument('--style',choices=STYLES,default='auto',help='Procedural cursor steering: auto, flow, stream, jump, chaos, alternating, staircase, wave, burst, syncopated, mixed')
+        p.add_argument('--out','-o',type=Path,help='Output directory; default: <script_dir>/maps/<song_name>')
     p.add_argument('--bpm',type=float,help='Override beat tracker with a constant BPM')
     p.add_argument('--beat-offset-ms',type=float,help='Beat-grid phase, only with --bpm; default 0')
     p.add_argument('--offset-ms',type=float,default=0,help='Shift notes only: positive = later, negative = earlier')
@@ -503,7 +508,7 @@ def main() -> int:
         times = select_times(a,cfg,args.offset_ms)
         if not times: raise ValueError('No active notes found. Check BPM, offsets or audio volume.')
         stage('MAP 2: placing notes')
-        notes = place_notes(times,cfg,args.seed)
+        notes = place_notes(times,cfg,args.seed,a)
         stage('SAVE: writing map files')
         report = export_chart(args.out,args.title or args.audio.stem,args.artist,args.mapper,audio,notes,a,cfg,args)
         if args.preview:
