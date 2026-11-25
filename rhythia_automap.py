@@ -20,7 +20,7 @@ import librosa
 import numpy as np
 import soundfile as sf
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 SR, HOP = 22050, 256
 KEYS = dict(zip('QWEASDZXC', [(0,0),(1,0),(2,0),(0,1),(1,1),(2,1),(0,2),(1,2),(2,2)]))
 COVER = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
