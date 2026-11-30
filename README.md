@@ -7,9 +7,10 @@ Supports MP3, OGG, WAV, FLAC (FFmpeg enables M4A/AAC and other formats).
 ## Features
 
 - Automatic BPM detection and beat tracking (or set `--bpm` manually)
+- Beat-aligned notes with extra hits on detected accents, denser streams in active sections, and bursts driven by fast accents
 - Difficulty scale 1–10 (generator setting, not an official star rating)
 - Exports `map.rhm` (Rhythia), `map.sspm` (SSPM v2), and `ssqe_raw.txt`
-- Deterministic output via `--seed`
+- Deterministic note placement via `--seed`
 
 ## Installation
 
@@ -86,7 +87,7 @@ Example: an easy-but-jumpy map — `python rhythia_automap.py song.mp3 -d 3 --st
 
 ### Windows
 
-Run `start_windows.bat` for an interactive prompt, or `run_diagnostic_windows.bat` if generation fails (saves a detailed log).
+Run `start_windows.bat` or `run_diagnostic_windows.bat` for the interactive launcher. Both save a `run.log` in the output folder and generate a `preview.ogg` with audible ticks at note times.
 
 ## Disclaimer
 

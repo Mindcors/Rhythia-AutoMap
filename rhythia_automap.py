@@ -20,7 +20,7 @@ import librosa
 import numpy as np
 import soundfile as sf
 
-VERSION = '1.1.0'
+VERSION = '1.1.1'
 SR, HOP = 22050, 256
 KEYS = dict(zip('QWEASDZXC', [(0,0),(1,0),(2,0),(0,1),(1,1),(2,1),(0,2),(1,2),(2,2)]))
 COVER = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
@@ -131,14 +131,14 @@ def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None) -> d
         beats = np.arange(first, duration, period)
     stage('ANALYZE 5: onset detection')
     onset_frames = librosa.onset.onset_detect(onset_envelope=env, sr=SR,
-        hop_length=HOP, backtrack=False, units='frames')
+        hop_length=HOP, normalize=False, delta=.25, units='frames')
     onsets = librosa.frames_to_time(onset_frames, sr=SR, hop_length=HOP)
     return dict(env=env, rms=rms, frame_times=ft, beats=beats, onsets=onsets,
                 bpm=tempo, duration=duration)
 
 
 PROFILES = [
-    dict(nps=1.5, speed=3,   jump=0.9,  onset=.85, sub=1, stream=0,  burst=0,  jw=0.0, name='Beginner'),
+    dict(nps=1.5, speed=3,   jump=1.0,  onset=.85, sub=1, stream=0,  burst=0,  jw=0.0, name='Beginner'),
     dict(nps=2.5, speed=5,   jump=1.0,  onset=.78, sub=1, stream=0,  burst=0,  jw=0.0, name='Easy'),
     dict(nps=4.0, speed=7,   jump=1.2,  onset=.70, sub=2, stream=0,  burst=0,  jw=0.05, name='Easy Plus'),
     dict(nps=6.0, speed=10,  jump=1.4,  onset=.62, sub=2, stream=0,  burst=0,  jw=0.10, name='Normal'),
@@ -209,6 +209,8 @@ def settings(difficulty: float, density: float, max_nps: float | None, style: st
 def select_times(a: dict, cfg: dict, shift_ms: float) -> list[int]:
     ft, env, rms = a['frame_times'], a['env'], a['rms']
     activity_floor = max(1e-5, float(rms.max()) * .035)
+    min_gap = math.ceil(1000 / cfg['max_nps'])
+
     def active(t: float) -> bool:
         i = int(round(t * SR / HOP))
         return bool(rms[max(0,i-2):min(len(rms),i+3)].max(initial=0) > activity_floor)
@@ -216,77 +218,84 @@ def select_times(a: dict, cfg: dict, shift_ms: float) -> list[int]:
         i = int(round(t * SR / HOP))
         return float(env[max(0,i-2):min(len(env),i+3)].max(initial=0))
     onsets = np.asarray(a['onsets'], dtype=float)
-    def onset_match(t: float, tolerance: float) -> float:
-        if not len(onsets): return 0.
-        i = int(np.searchsorted(onsets, t))
-        nearby = onsets[max(0,i-1):min(len(onsets),i+2)]
-        if not len(nearby): return 0.
-        distance = float(np.min(np.abs(nearby-t)))
-        return strength(t) * max(0., 1 - distance / max(tolerance, 1e-6))
+    def onset_match(t: float, tolerance: float) -> float | None:
+        i = bisect.bisect_left(onsets, t - tolerance)
+        return float(onsets[i]) if i < len(onsets) and onsets[i] <= t + tolerance else None
+
     beats = a['beats']
-    grid = []
-    for i in range(len(beats)-1):
-        for j in range(cfg['subdivisions']):
-            grid.append(beats[i] + (beats[i+1]-beats[i])*j/cfg['subdivisions'])
-    if len(beats):
-        grid.append(beats[-1])
-    grid = np.asarray(grid)
+    subdivisions = cfg['subdivisions']
+    base_stream = cfg.get('stream_subdivisions', 0)
+    burst = cfg.get('burst_subdivisions', 0)
+    stream_floor = max(float(np.percentile(rms, 65)), float(rms.max()) * .18) * .5
+    grid: list[float] = []
     candidates: dict[int,float] = {}
+
     def add(t: float, score: float):
         if 0 <= t < a['duration'] and active(t):
             ms = int(round(t*1000 + shift_ms))
             if 0 <= ms < int(a['duration']*1000):
                 candidates[ms] = max(candidates.get(ms, -1), score)
-    stride = max(1, int(round((2 if cfg['difficulty'] < 3 else 1) / cfg['density'])))
-    for i,t in enumerate(beats):
+    stride = max(1, round((2 if cfg['difficulty'] < 2 else 1) / cfg['density']))
+    for i, t in enumerate(beats):
         if i % stride == 0:
-            add(float(t), .65 + .35*min(strength(t), 3))
-    base_subdiv = cfg.get('stream_subdivisions',0)
-    if base_subdiv:
-        reference = max(float(np.percentile(rms,65)),float(rms.max())*.18,1e-6)
-        for i in range(len(beats)-1):
-            left,right = float(beats[i]),float(beats[i+1])
-            period = right-left
-            if period<=0: continue
-            energy = float(np.interp((left+right)/2,ft[:len(rms)],rms[:len(ft)]))
-            if energy < reference*.18: continue
-            subdivision = base_subdiv
-            burst = cfg.get('burst_subdivisions',0)
-            burst_section = (i%8 in (4,5)) if cfg['difficulty']>=10 else (i%16==12)
-            if burst and burst_section and energy>=reference*.40:
-                subdivision = burst
-            while subdivision>1 and (period/subdivision*1000 < math.ceil(1000/cfg['max_nps'])):
-                subdivision//=2
-            if cfg['density']<.8: subdivision=max(1,subdivision//2)
-            for j in range(subdivision):
-                t=left+period*j/subdivision
-                hit = onset_match(t, min(.065, period*.16))
-                add(t, .90 + .20*min(strength(t),3) + .65*min(hit,3)
-                    + (.15 if subdivision>base_subdiv else 0))
+            add(float(t), 2.4 + .3 * min(strength(t), 3))
+
+        grid.append(float(t))
+        if i + 1 == len(beats):
+            break
+        period = float(beats[i + 1] - t)
+        grid.extend(float(t + period * j / subdivisions) for j in range(1, subdivisions))
+        if not base_stream:
+            continue
+        energy = float(np.interp(t + period / 2, ft[:len(rms)], rms[:len(ft)]))
+        if energy < stream_floor:
+            continue
+
+        division = base_stream
+        if burst > base_stream and energy >= stream_floor * 1.3:
+            tolerance = min(.04, .45 * period / burst)
+            accents = 0
+            for j in range(1, burst):
+                if (j * base_stream) % burst == 0:
+                    continue
+                hit = onset_match(t + period * j / burst, tolerance)
+                if hit is not None and strength(hit) >= cfg['onset_threshold']:
+                    accents += 1
+            if accents >= 2:
+                division = burst
+        while division > 1 and period / division * 1000 < min_gap:
+            division //= 2
+        if cfg['density'] < .8:
+            division = max(1, division // 2)
+        for j in range(1, division):
+            time = float(t + period * j / division)
+            hit = onset_match(time, min(.045, .45 * period / division))
+            score = 1.2 if hit is None else 2.2 + .45 * min(strength(hit), 3)
+            add(time, score)
+
     for t in onsets:
         s = strength(float(t))
         if s < cfg['onset_threshold']:
             continue
-        nearest = float(grid[np.argmin(abs(grid-t))]) if len(grid) else float(t)
-        distance = abs(nearest-t)
-        if distance <= .045:
-            add(nearest, 1.1 + min(s,3))
-        elif cfg['difficulty'] >= 4:
-            add(float(t), .9 + min(s,3))
+        i = bisect.bisect_left(grid, t)
+        near = grid[max(0, i - 1):i + 1]
+        if near:
+            nearest = min(near, key=lambda point: abs(point - t))
+            if abs(nearest - t) <= .045:
+                if subdivisions > 1:
+                    add(nearest, 1.7 + .45 * min(s, 3))
+                continue
+        if cfg['difficulty'] >= 4 and s >= 1.35 * cfg['onset_threshold']:
+            add(float(t), 1.1 + .35 * min(s, 3))
+
     chosen: list[int] = []
-    min_gap = math.ceil(1000 / cfg['max_nps'])
-    window_cap = max(1, math.ceil(cfg['max_nps']))
-    for ms,score in sorted(candidates.items(), key=lambda kv: (-kv[1],kv[0])):
+    for ms in sorted(candidates, key=lambda ms: (-candidates[ms], ms)):
         i = bisect.bisect_left(chosen, ms)
-        if i and ms-chosen[i-1] < min_gap: continue
-        if i < len(chosen) and chosen[i]-ms < min_gap: continue
-        trial = chosen.copy()
-        trial.insert(i,ms)
-        valid = True
-        for j in range(max(0,i-window_cap), i+1):
-            if j+window_cap < len(trial) and trial[j+window_cap]-trial[j] < 1000:
-                valid = False; break
-        if valid: chosen = trial
+        if i and ms - chosen[i - 1] < min_gap:
+            continue
+        if i < len(chosen) and chosen[i] - ms < min_gap:
+            continue
+        chosen.insert(i, ms)
     return chosen
 
 
@@ -296,14 +305,15 @@ def adjacent_pairs() -> list[str]:
             if max(abs(KEYS[a][0]-KEYS[b][0]), abs(KEYS[a][1]-KEYS[b][1])) <= 1]
 
 
-def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = None) -> list[dict]:
+def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = None,
+                note_offset_ms: float = 0) -> list[dict]:
     rng = np.random.default_rng(seed)
     style = cfg.get('style', 'auto')
     cells = np.array(list(KEYS.values()), dtype=float)
     prev = np.array([1., 1.])
     heading = np.array([1., 0.])
-    heading /= np.linalg.norm(heading)
     beats = np.asarray((analysis or {}).get('beats', []), dtype=float)
+    beat_period = float(np.median(np.diff(beats))) if len(beats) > 1 else .5
     env = np.asarray((analysis or {}).get('env', []), dtype=float)
     rms = np.asarray((analysis or {}).get('rms', []), dtype=float)
     frame_times = np.asarray((analysis or {}).get('frame_times', []), dtype=float)
@@ -311,21 +321,24 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
     rms_scale = max(float(np.percentile(rms, 85)) if len(rms) else 0, 1e-6)
     out = []
     for i, ms in enumerate(times):
-        t = ms / 1000
+        t = (ms - note_offset_ms) / 1000
         dt = (ms - times[i - 1]) / 1000 if i else 1.
         limit = min(cfg['max_jump'], cfg['speed'] * dt)
-        dist = np.linalg.norm(cells - prev, axis=1)
+        steps = cells - prev
+        dist = np.linalg.norm(steps, axis=1)
         allowed = np.where(dist <= limit + 1e-8)[0]
-        if not len(allowed): allowed = np.array([int(np.argmin(dist))])
 
         frame = int(np.searchsorted(frame_times, t)) if len(frame_times) else 0
         env_value = float(env[min(frame, len(env)-1)]) if len(env) else 0.
         rms_value = float(rms[min(frame, len(rms)-1)]) if len(rms) else 0.
         onset_energy = float(np.clip(env_value / env_scale, 0, 1.5))
         loudness = float(np.clip(rms_value / rms_scale, 0, 1.5))
-        beat_index = int(np.argmin(np.abs(beats - t))) if len(beats) else 0
-        beat_distance = abs(float(beats[beat_index]) - t) if len(beats) else 1.
-        beat_period = float(np.median(np.diff(beats))) if len(beats) > 1 else .5
+        beat_index, beat_distance = 0, 1.
+        if len(beats):
+            beat_index = bisect.bisect_left(beats, t)
+            if beat_index == len(beats) or (beat_index and t - beats[beat_index - 1] <= beats[beat_index] - t):
+                beat_index -= 1
+            beat_distance = abs(float(beats[beat_index]) - t)
         on_beat = float(np.clip(1 - beat_distance / max(beat_period * .22, .035), 0, 1))
         downbeat = float(beat_index % 4 == 0) * on_beat
         energy = float(np.clip(.48 * onset_energy + .32 * loudness + .14 * on_beat + .06 * downbeat, 0, 1))
@@ -351,13 +364,15 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
             turn *= 1 + .35 * energy
         angle = math.atan2(heading[1], heading[0]) + turn
         heading = np.array([math.cos(angle), math.sin(angle)])
+        outward = ((prev == 0) & (heading < 0)) | ((prev == 2) & (heading > 0))
+        heading[outward] *= -1
 
         movement = .25 + energy * (.35 + cfg['jump_weight'] * cfg['max_jump'] * .75)
         if style in ('flow', 'stream'):
             movement *= .8
         elif style in ('jump', 'burst'):
             movement *= 1.25
-        desired_step = min(limit, movement)
+        desired_step = min(limit, max(1., movement))
         target = np.clip(prev + heading * desired_step, 0, 2)
 
         if style == 'chaos':
@@ -368,7 +383,8 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
             if len(allowed) > 1:
                 cost[dist < .1] += .55 + .45 * (1 - energy)
             if style in ('flow', 'wave', 'stream'):
-                cost += .12 * np.abs(np.cross(heading, cells - prev))
+                cross = heading[0] * steps[:, 1] - heading[1] * steps[:, 0]
+                cost += .12 * np.abs(cross)
             idx = int(allowed[np.argmin(cost[allowed])])
         pos = cells[idx]
         out.append(dict(Time=int(ms), X=int(pos[0]), Y=int(pos[1])))
@@ -458,7 +474,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('audio',type=Path,help='MP3, OGG, WAV, FLAC; FFmpeg enables M4A/AAC etc.')
     p.add_argument('--difficulty','-d',type=float,default=5,help='Generator scale 1..10 (Beginner..Extreme); 9-10 = extreme streams and jumps, NOT official stars')
     p.add_argument('--style',choices=STYLES,default='auto',help='Procedural cursor steering: auto, flow, stream, jump, chaos, alternating, staircase, wave, burst, syncopated, mixed')
-        p.add_argument('--out','-o',type=Path,help='Output directory; default: <script_dir>/maps/<song_name>')
+    p.add_argument('--out','-o',type=Path,help='Output directory; default: <script_dir>/maps/<song_name>')
     p.add_argument('--bpm',type=float,help='Override beat tracker with a constant BPM')
     p.add_argument('--beat-offset-ms',type=float,help='Beat-grid phase, only with --bpm; default 0')
     p.add_argument('--offset-ms',type=float,default=0,help='Shift notes only: positive = later, negative = earlier')
@@ -508,7 +524,7 @@ def main() -> int:
         times = select_times(a,cfg,args.offset_ms)
         if not times: raise ValueError('No active notes found. Check BPM, offsets or audio volume.')
         stage('MAP 2: placing notes')
-        notes = place_notes(times,cfg,args.seed,a)
+        notes = place_notes(times,cfg,args.seed,a,args.offset_ms)
         stage('SAVE: writing map files')
         report = export_chart(args.out,args.title or args.audio.stem,args.artist,args.mapper,audio,notes,a,cfg,args)
         if args.preview:

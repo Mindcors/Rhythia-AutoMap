@@ -2,24 +2,35 @@
 setlocal DisableDelayedExpansion
 chcp 65001 >nul
 cd /d "%~dp0"
+set "PYTHON=.venv\Scripts\python.exe"
+set "PYTHONUTF8=1"
 set "ROOT=%~dp0maps"
-if not exist "%ROOT%" mkdir "%ROOT%"
-if not exist "%ROOT%" goto folderfail
-if exist ".venv\Scripts\python.exe" goto ready
+if exist "%PYTHON%" (
+    "%PYTHON%" -c "import sys; raise SystemExit(sys.version_info < (3, 10))" >nul 2>&1
+    if not errorlevel 1 goto checkdeps
+)
 where py >nul 2>nul
 if errorlevel 1 goto usepython
 py -3 -m venv .venv
-if errorlevel 1 goto failsetup
-goto install
+if not errorlevel 1 goto install
 :usepython
 python -m venv .venv
 if errorlevel 1 goto failsetup
+goto install
+:checkdeps
+"%PYTHON%" -c "import librosa, numpy, soundfile, numba, soxr" >nul 2>&1
+if not errorlevel 1 goto ready
 :install
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
+"%PYTHON%" -m pip install -r requirements.txt
 if errorlevel 1 goto failsetup
 :ready
+set "SONG="
 set /p "SONG=Audio file path (you can drag a file here): "
+if not defined SONG goto badsong
 set "SONG=%SONG:"=%"
+if not defined SONG goto badsong
+if not exist "%SONG%" goto badsong
+if exist "%SONG%\" goto badsong
 echo.
 echo   Difficulty table (generator scale, NOT official stars):
 echo     1 Beginner - very sparse notes, tiny steps
@@ -33,8 +44,12 @@ echo     8 Very Hard - dense streams, occasional bursts
 echo     9 Expert   - 32nd grid, very dense streams
 echo    10 Extreme  - maximum timing density and movement
 echo.
+set "DIFF="
 set /p "DIFF=Difficulty 1-10: "
-if "%DIFF%"=="" set "DIFF=5"
+if defined DIFF set "DIFF=%DIFF:"=%"
+if not defined DIFF set "DIFF=5"
+if not exist "%ROOT%" mkdir "%ROOT%"
+if not exist "%ROOT%" goto folderfail
 for %%F in ("%SONG%") do set "NAME=%%~nF"
 set "OUT=%ROOT%\%NAME%"
 set /a N=2
@@ -50,8 +65,8 @@ set "LOG=%OUT%\run.log"
 echo.
 echo Output folder: "%OUT%"
 echo Generating, please wait. The folder will open when done.
-".venv\Scripts\python.exe" -c "import sys,platform,struct,importlib.metadata as m; print('Python:',sys.version); print('Executable:',sys.executable); print('Platform:',platform.platform()); print('Bits:',struct.calcsize('P')*8); print({p:m.version(p) for p in ['numpy','librosa','numba','llvmlite','soundfile','soxr']})" > "%LOG%" 2>&1
-".venv\Scripts\python.exe" -X faulthandler -u rhythia_automap.py "%SONG%" --difficulty "%DIFF%" --out "%OUT%" --preview >> "%LOG%" 2>&1
+"%PYTHON%" -c "import sys,platform,struct,importlib.metadata as m; print('Python:',sys.version); print('Executable:',sys.executable); print('Platform:',platform.platform()); print('Bits:',struct.calcsize('P')*8); print({p:m.version(p) for p in ['numpy','librosa','numba','llvmlite','soundfile','soxr']})" > "%LOG%" 2>&1
+"%PYTHON%" -X faulthandler -u rhythia_automap.py "%SONG%" --difficulty "%DIFF%" --out "%OUT%" --preview >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 echo. >> "%LOG%"
 echo Process exit code: %RC% >> "%LOG%"
@@ -74,7 +89,11 @@ start "" explorer.exe "%OUT%"
 pause
 exit /b 1
 :failsetup
-echo Python setup failed. Install Python 3.10-3.13 and unpack the entire ZIP first.
+echo Python setup failed. Check the error above and make sure Python 3.10 or later is installed.
+pause
+exit /b 1
+:badsong
+echo Audio file not found. Run the launcher again and enter the path to an audio file.
 pause
 exit /b 1
 :folderfail
