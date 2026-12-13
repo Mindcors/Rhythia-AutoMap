@@ -14,6 +14,59 @@ import rhythia_automap as automap
 
 
 class GenerationTests(unittest.TestCase):
+    @staticmethod
+    def pulses(times, duration, frequencies=(110, 850)):
+        sr = automap.SR
+        signal = np.zeros(round(duration * sr), dtype=np.float32)
+        t = np.arange(round(.08 * sr)) / sr
+        for i, time in enumerate(times):
+            start = round(time * sr)
+            freq = frequencies[i % len(frequencies)]
+            signal[start:start + len(t)] += np.sin(2 * np.pi * freq * t) * np.exp(-40 * t)
+        return signal
+
+    def test_normal_plus_captures_fast_accents_with_or_without_a_manual_grid(self):
+        hits = np.arange(.137, 9.6, .125)
+        signal = self.pulses(hits, 10)
+        for bpm, offset in [(120, 137), (None, None)]:
+            with self.subTest(bpm=bpm):
+                analysis = automap.analyze(signal, bpm, offset)
+                cfg = automap.settings(5, 1, None)
+                times = np.array(automap.select_times(analysis, cfg, 0))
+                errors = np.abs(times[:, None] - hits * 1000)
+                self.assertGreaterEqual(np.mean(errors.min(axis=0) < 16), .95)
+                self.assertLess(errors.min(axis=1).max(), 16)
+                self.assertGreaterEqual(np.diff(times).min(), math.ceil(1000 / cfg['max_nps']))
+
+    def test_streams_follow_attacks_and_rest_during_silence(self):
+        hits = np.r_[np.arange(.2, 3, .25), np.arange(5.2, 8, .25)]
+        signal = self.pulses(hits, 8.5)
+        analysis = automap.analyze(signal, 120, 200)
+        times = automap.select_times(analysis, automap.settings(8, 1, None), 0)
+        self.assertEqual(times, np.rint(hits * 1000).astype(int).tolist())
+
+    def test_syncopation_is_not_dragged_to_a_nearby_empty_grid_slot(self):
+        hits = np.array([.5, .787, 1, 1.287, 1.5, 1.787, 2, 2.287])
+        signal = self.pulses(hits, 3)
+        analysis = automap.analyze(signal, 120, 0)
+        times = automap.select_times(analysis, automap.settings(5, 1, None), 0)
+        np.testing.assert_allclose(times, hits * 1000, atol=16)
+
+    def test_one_attack_near_a_beat_does_not_become_two_notes(self):
+        hits = np.arange(.28, 8, .5)
+        analysis = automap.analyze(self.pulses(hits, 8), 120, 250)
+        times = automap.select_times(analysis, automap.settings(10, 1, None), 0)
+        np.testing.assert_allclose(times, hits * 1000, atol=12)
+
+    def test_low_density_skips_even_strong_beats(self):
+        hits = np.arange(.25, 8, .5)
+        analysis = automap.analyze(self.pulses(hits, 8), 120, 250)
+        times = automap.select_times(analysis, automap.settings(5, .25, None), 0)
+        self.assertEqual(times, list(range(250, 8000, 2000)))
+
+    def test_gap_limit_keeps_two_strong_hits_around_a_peak(self):
+        self.assertEqual(automap.spaced_notes({100: 2., 170: 3., 240: 2.}, 100), [100, 240])
+
     def test_beginner_moves_one_cell_when_there_is_time(self):
         times = list(range(0, 8000, 1000))
         cfg = automap.settings(1, 1, None)
@@ -21,6 +74,22 @@ class GenerationTests(unittest.TestCase):
 
         for first, second in zip(notes, notes[1:]):
             self.assertEqual(math.hypot(first['X'] - second['X'], first['Y'] - second['Y']), 1)
+
+    def test_equal_tempo_does_not_imply_equal_paths_or_repeated_loops(self):
+        hits = np.arange(.2, 16, .5)
+        times = np.rint(hits * 1000).astype(int).tolist()
+
+        def path(freq, difficulty, seed):
+            analysis = automap.analyze(self.pulses(hits, 16, (freq,)), 120, 200)
+            notes = automap.place_notes(times, automap.settings(difficulty, 1, None), seed, analysis)
+            return [(n['X'], n['Y']) for n in notes]
+
+        first = path(110, 3, 42)
+        self.assertEqual(first, path(110, 3, 42))
+        for other in (path(880, 3, 42), path(110, 4, 42), path(110, 3, 43)):
+            self.assertGreater(sum(a != b for a, b in zip(first, other)), len(hits) // 2)
+        self.assertFalse(any(first[i:i+4] == first[i+4:i+8] == first[i+8:i+12]
+                             for i in range(len(first) - 11)))
 
     def test_stream_bursts_follow_accents_and_avoid_quiet_sections(self):
         frame_times = np.arange(0, 10, automap.HOP / automap.SR)

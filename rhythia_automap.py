@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -18,10 +19,14 @@ import zipfile
 
 import librosa
 import numpy as np
+from scipy.ndimage import uniform_filter1d
+from scipy.signal import find_peaks
 import soundfile as sf
 
-VERSION = '1.1.1'
-SR, HOP = 22050, 256
+from vocals import vocal_events
+
+VERSION = '1.3.0'
+SR, HOP = 22050, 128
 KEYS = dict(zip('QWEASDZXC', [(0,0),(1,0),(2,0),(0,1),(1,1),(2,1),(0,2),(1,2),(2,2)]))
 COVER = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
 
@@ -95,23 +100,38 @@ def load_audio(path: Path) -> tuple[np.ndarray, bytes]:
     return y, audio_bytes
 
 
-def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None) -> dict:
-    stage('ANALYZE 1: broadband onset strength')
-    full_env = librosa.onset.onset_strength(y=y, sr=SR, hop_length=HOP)
-    full_env /= max(float(np.percentile(full_env, 95)), 1e-8)
-    stage('ANALYZE 2: bass onset strength')
-    bass_env = librosa.onset.onset_strength(y=y, sr=SR, hop_length=HOP,
-                    fmin=25, fmax=300, n_mels=24)
-    bass_env /= max(float(np.percentile(bass_env, 95)), 1e-8)
-    env = .5*full_env + .5*bass_env
-    beat_env = .3*full_env + .7*bass_env
-    stage('ANALYZE 3: RMS activity')
-    rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=HOP)[0]
+def onset_envelopes(y: np.ndarray, rms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    spectrum = librosa.feature.melspectrogram(
+        y=y, sr=SR, hop_length=HOP, n_fft=1024, n_mels=72, power=1.0, center=True)
+    flux = np.maximum(spectrum[:, 2:] - spectrum[:, :-2], 0)
+    floor = max(float(flux.sum(axis=0).max()) * .06, 1e-8)
+
+    def band(start: int, stop: int | None) -> np.ndarray:
+        changes = np.pad(flux[start:stop].sum(axis=0), 1)
+        scale = max(float(np.percentile(changes, 95)), floor)
+        return np.minimum(changes / scale, 4.)
+
+    bass, mid, high = band(0, 6), band(6, 32), band(32, None)
+    env = .4 * np.maximum.reduce([bass, mid, high]) + .1 * bass + .2 * mid + .3 * high
+    local = uniform_filter1d(env, round(2 * SR / HOP))
+    env /= 1.6 * np.sqrt(np.maximum(local, .1))
+    short_rms = librosa.feature.rms(y=y, frame_length=2 * HOP, hop_length=HOP)[0]
+    env[short_rms <= .15 * rms] = 0.
+    env[3:-3] *= rms[6:] >= .4 * rms[:-6]
+    return env, .75 * env + .25 * bass
+
+
+def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None, *,
+            detect_vocals: bool = True, vocal_stem: np.ndarray | None = None) -> dict:
+    stage('ANALYZE 1: RMS activity')
+    rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=HOP)[0]
+    stage('ANALYZE 2: multi-band spectral flux')
+    env, beat_env = onset_envelopes(y, rms)
     frames = np.arange(len(env))
     ft = librosa.frames_to_time(frames, sr=SR, hop_length=HOP)
     duration = len(y) / SR
     if bpm is None:
-        stage('ANALYZE 4: automatic beat tracking (librosa/numba)')
+        stage('ANALYZE 3: automatic beat tracking (librosa/numba)')
         tempo, bf = librosa.beat.beat_track(onset_envelope=beat_env, sr=SR,
                     hop_length=HOP, trim=False)
         beats = librosa.frames_to_time(bf, sr=SR, hop_length=HOP)
@@ -129,12 +149,18 @@ def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None) -> d
         period = 60 / bpm
         first = phase + math.ceil(-phase / period) * period
         beats = np.arange(first, duration, period)
-    stage('ANALYZE 5: onset detection')
-    onset_frames = librosa.onset.onset_detect(onset_envelope=env, sr=SR,
-        hop_length=HOP, normalize=False, delta=.25, units='frames')
-    onsets = librosa.frames_to_time(onset_frames, sr=SR, hop_length=HOP)
+    stage('ANALYZE 4: onset detection')
+    onset_frames, _ = find_peaks(env, prominence=.18, distance=round(.032 * SR / HOP))
+    onsets = ft[onset_frames]
+    track_id = hashlib.blake2b(np.ascontiguousarray(y), digest_size=8).hexdigest()
+    vocal_times = vocal_scores = pitch_changes = np.empty(0)
+    if detect_vocals:
+        stage('ANALYZE 5: voiced syllables and pitch changes')
+        source = y if vocal_stem is None else vocal_stem[:len(y)]
+        vocal_times, vocal_scores, pitch_changes = vocal_events(source, SR, HOP)
     return dict(env=env, rms=rms, frame_times=ft, beats=beats, onsets=onsets,
-                bpm=tempo, duration=duration)
+                vocal_times=vocal_times, vocal_scores=vocal_scores, pitch_changes=pitch_changes,
+                bpm=tempo, duration=duration, track_id=track_id)
 
 
 PROFILES = [
@@ -142,7 +168,7 @@ PROFILES = [
     dict(nps=2.5, speed=5,   jump=1.0,  onset=.78, sub=1, stream=0,  burst=0,  jw=0.0, name='Easy'),
     dict(nps=4.0, speed=7,   jump=1.2,  onset=.70, sub=2, stream=0,  burst=0,  jw=0.05, name='Easy Plus'),
     dict(nps=6.0, speed=10,  jump=1.4,  onset=.62, sub=2, stream=0,  burst=0,  jw=0.10, name='Normal'),
-    dict(nps=8.7, speed=14,  jump=1.7,  onset=.55, sub=2, stream=0,  burst=0,  jw=0.15, name='Normal Plus'),
+    dict(nps=10., speed=14,  jump=1.7,  onset=.55, sub=4, stream=0,  burst=0,  jw=0.15, name='Normal Plus'),
     dict(nps=12., speed=20,  jump=2.0,  onset=.48, sub=4, stream=0,  burst=0,  jw=0.25, name='Hard'),
     dict(nps=16., speed=28,  jump=2.4,  onset=.40, sub=4, stream=4,  burst=0,  jw=0.40, name='Hard Plus'),
     dict(nps=24., speed=44,  jump=2.6,  onset=.32, sub=4, stream=4,  burst=8,  jw=0.60, name='Very Hard'),
@@ -206,97 +232,105 @@ def settings(difficulty: float, density: float, max_nps: float | None, style: st
     return cfg
 
 
+def spaced_notes(candidates: dict[int, float], min_gap: int) -> list[int]:
+    times = sorted(candidates)
+    best = [0.]
+    previous = []
+    for i, ms in enumerate(times):
+        count = bisect.bisect_right(times, ms - min_gap, 0, i)
+        previous.append(count)
+        best.append(max(best[i], best[count] + candidates[ms]))
+
+    chosen = []
+    i = len(times)
+    while i:
+        if best[i] > best[i - 1]:
+            chosen.append(times[i - 1])
+            i = previous[i - 1]
+        else:
+            i -= 1
+    return chosen[::-1]
+
+
+def nearby_index(times, t: float, tolerance: float) -> int | None:
+    i = bisect.bisect_left(times, t)
+    if i and (i == len(times) or t - times[i-1] <= times[i] - t):
+        i -= 1
+    return i if i < len(times) and abs(times[i] - t) <= tolerance else None
+
+
 def select_times(a: dict, cfg: dict, shift_ms: float) -> list[int]:
     ft, env, rms = a['frame_times'], a['env'], a['rms']
-    activity_floor = max(1e-5, float(rms.max()) * .035)
-    min_gap = math.ceil(1000 / cfg['max_nps'])
-
-    def active(t: float) -> bool:
-        i = int(round(t * SR / HOP))
-        return bool(rms[max(0,i-2):min(len(rms),i+3)].max(initial=0) > activity_floor)
-    def strength(t: float) -> float:
-        i = int(round(t * SR / HOP))
-        return float(env[max(0,i-2):min(len(env),i+3)].max(initial=0))
+    beats = np.asarray(a['beats'], dtype=float)
     onsets = np.asarray(a['onsets'], dtype=float)
-    def onset_match(t: float, tolerance: float) -> float | None:
-        i = bisect.bisect_left(onsets, t - tolerance)
-        return float(onsets[i]) if i < len(onsets) and onsets[i] <= t + tolerance else None
-
-    beats = a['beats']
-    subdivisions = cfg['subdivisions']
-    base_stream = cfg.get('stream_subdivisions', 0)
-    burst = cfg.get('burst_subdivisions', 0)
+    activity_floor = max(1e-5, float(rms.max()) * .035)
     stream_floor = max(float(np.percentile(rms, 65)), float(rms.max()) * .18) * .5
-    grid: list[float] = []
-    candidates: dict[int,float] = {}
+    candidates: dict[int, float] = {}
 
-    def add(t: float, score: float):
-        if 0 <= t < a['duration'] and active(t):
-            ms = int(round(t*1000 + shift_ms))
-            if 0 <= ms < int(a['duration']*1000):
-                candidates[ms] = max(candidates.get(ms, -1), score)
+    def add(t: float, score: float) -> None:
+        if not 0 <= t < a['duration']:
+            return
+        frame = int(round(t * SR / HOP))
+        if rms[max(0, frame - 2):frame + 3].max(initial=0) <= activity_floor:
+            return
+        ms = int(round(t * 1000 + shift_ms))
+        if 0 <= ms < int(a['duration'] * 1000):
+            candidates[ms] = max(candidates.get(ms, 0.), score)
+
     stride = max(1, round((2 if cfg['difficulty'] < 2 else 1) / cfg['density']))
-    for i, t in enumerate(beats):
-        if i % stride == 0:
-            add(float(t), 2.4 + .3 * min(strength(t), 3))
-
-        grid.append(float(t))
-        if i + 1 == len(beats):
-            break
-        period = float(beats[i + 1] - t)
-        grid.extend(float(t + period * j / subdivisions) for j in range(1, subdivisions))
-        if not base_stream:
-            continue
-        energy = float(np.interp(t + period / 2, ft[:len(rms)], rms[:len(ft)]))
-        if energy < stream_floor:
-            continue
-
-        division = base_stream
-        if burst > base_stream and energy >= stream_floor * 1.3:
-            tolerance = min(.04, .45 * period / burst)
-            accents = 0
-            for j in range(1, burst):
-                if (j * base_stream) % burst == 0:
-                    continue
-                hit = onset_match(t + period * j / burst, tolerance)
-                if hit is not None and strength(hit) >= cfg['onset_threshold']:
-                    accents += 1
-            if accents >= 2:
-                division = burst
-        while division > 1 and period / division * 1000 < min_gap:
-            division //= 2
-        if cfg['density'] < .8:
-            division = max(1, division // 2)
-        for j in range(1, division):
-            time = float(t + period * j / division)
-            hit = onset_match(time, min(.045, .45 * period / division))
-            score = 1.2 if hit is None else 2.2 + .45 * min(strength(hit), 3)
-            add(time, score)
-
-    for t in onsets:
-        s = strength(float(t))
-        if s < cfg['onset_threshold']:
-            continue
-        i = bisect.bisect_left(grid, t)
-        near = grid[max(0, i - 1):i + 1]
-        if near:
-            nearest = min(near, key=lambda point: abs(point - t))
-            if abs(nearest - t) <= .045:
-                if subdivisions > 1:
-                    add(nearest, 1.7 + .45 * min(s, 3))
+    if cfg['subdivisions'] > 1:
+        period = float(np.median(np.diff(beats))) if len(beats) > 1 else 60 / a.get('bpm', 120)
+        strengths = np.interp(onsets, ft, env)
+        levels = np.interp(onsets, ft, rms)
+        for hit, strength, level in zip(onsets, strengths, levels):
+            i = max(0, bisect.bisect_right(beats, hit) - 1)
+            left = beats[i] if len(beats) else 0.
+            step = beats[i + 1] - left if i < len(beats) - 1 else period
+            division = cfg['subdivisions']
+            stream = level >= stream_floor and cfg['stream_subdivisions'] > 0
+            if stream:
+                division = max(division, cfg['stream_subdivisions'], cfg['burst_subdivisions'])
+            slot = step / division
+            j = round((hit - left) / slot)
+            grid = left + j * slot
+            distance = abs(hit - grid)
+            aligned = distance <= min(.028, .35 * slot)
+            on_beat = aligned and j % division == 0
+            if on_beat and (i + j // division) % stride:
                 continue
-        if cfg['difficulty'] >= 4 and s >= 1.35 * cfg['onset_threshold']:
-            add(float(t), 1.1 + .35 * min(s, 3))
+            threshold = cfg['onset_threshold']
+            if aligned:
+                threshold *= .60 if stream else .75
+            elif cfg['difficulty'] < 4:
+                continue
+            else:
+                threshold *= 1.25
+            if strength < threshold:
+                continue
 
-    chosen: list[int] = []
-    for ms in sorted(candidates, key=lambda ms: (-candidates[ms], ms)):
-        i = bisect.bisect_left(chosen, ms)
-        if i and ms - chosen[i - 1] < min_gap:
-            continue
-        if i < len(chosen) and chosen[i] - ms < min_gap:
-            continue
-        chosen.insert(i, ms)
-    return chosen
+            time = grid if distance <= min(.016, .25 * slot) else hit
+            score = 1. + min(float(strength), 3.) + .45 * aligned + .55 * on_beat
+            add(float(time), score)
+
+    if cfg['difficulty'] >= 4 and stride == 1:
+        rhythmic = sorted(candidates)
+        for t, confidence in zip(a.get('vocal_times', ()), a.get('vocal_scores', ())):
+            if confidence < .8 * cfg['onset_threshold']:
+                continue
+            j = nearby_index(rhythmic, t * 1000 + shift_ms, 40)
+            if j is not None:
+                candidates[rhythmic[j]] += .9 * confidence
+            else:
+                k = nearby_index(onsets, t, .025)
+                add(float(onsets[k] if k is not None else t), 1.25 + 1.6 * confidence)
+
+    attacks = sorted(candidates)
+    for t in beats[::stride]:
+        ms = round(t * 1000 + shift_ms)
+        if nearby_index(attacks, ms, 60) is None:
+            add(float(t), 1.)
+
+    return spaced_notes(candidates, math.ceil(1000 / cfg['max_nps']))
 
 
 def adjacent_pairs() -> list[str]:
@@ -307,16 +341,22 @@ def adjacent_pairs() -> list[str]:
 
 def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = None,
                 note_offset_ms: float = 0) -> list[dict]:
-    rng = np.random.default_rng(seed)
     style = cfg.get('style', 'auto')
+    track = (analysis or {}).get('track_id', '')
+    identity = f"{track}/{cfg['difficulty']:g}/{style}".encode()
+    variation = int.from_bytes(hashlib.blake2b(identity, digest_size=8).digest(), 'little')
+    rng = np.random.default_rng([seed, variation])
     cells = np.array(list(KEYS.values()), dtype=float)
     prev = np.array([1., 1.])
-    heading = np.array([1., 0.])
+    angle = rng.uniform(-math.pi, math.pi)
+    heading = np.array([math.cos(angle), math.sin(angle)])
+    recent = []
     beats = np.asarray((analysis or {}).get('beats', []), dtype=float)
     beat_period = float(np.median(np.diff(beats))) if len(beats) > 1 else .5
     env = np.asarray((analysis or {}).get('env', []), dtype=float)
     rms = np.asarray((analysis or {}).get('rms', []), dtype=float)
     frame_times = np.asarray((analysis or {}).get('frame_times', []), dtype=float)
+    vocal_times = (analysis or {}).get('vocal_times', ())
     env_scale = max(float(np.percentile(env, 90)) if len(env) else 0, 1e-6)
     rms_scale = max(float(np.percentile(rms, 85)) if len(rms) else 0, 1e-6)
     out = []
@@ -329,7 +369,7 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
         allowed = np.where(dist <= limit + 1e-8)[0]
 
         frame = int(np.searchsorted(frame_times, t)) if len(frame_times) else 0
-        env_value = float(env[min(frame, len(env)-1)]) if len(env) else 0.
+        env_value = float(env[max(0, frame-3):frame+3].max(initial=0))
         rms_value = float(rms[min(frame, len(rms)-1)]) if len(rms) else 0.
         onset_energy = float(np.clip(env_value / env_scale, 0, 1.5))
         loudness = float(np.clip(rms_value / rms_scale, 0, 1.5))
@@ -342,6 +382,11 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
         on_beat = float(np.clip(1 - beat_distance / max(beat_period * .22, .035), 0, 1))
         downbeat = float(beat_index % 4 == 0) * on_beat
         energy = float(np.clip(.48 * onset_energy + .32 * loudness + .14 * on_beat + .06 * downbeat, 0, 1))
+        vocal = nearby_index(vocal_times, t, .04)
+        pitch_step = 0.
+        if vocal is not None:
+            energy = max(energy, float(analysis['vocal_scores'][vocal]))
+            pitch_step = float(analysis['pitch_changes'][vocal])
 
         turn = rng.normal(0, .16 + .38 * energy)
         if onset_energy > .70:
@@ -380,13 +425,18 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
         else:
             cost = np.linalg.norm(cells - target, axis=1)
             cost += .35 * np.abs(dist - desired_step)
+            cost += np.clip(pitch_step / 3, -1., 1.) * steps[:, 1]
+            for src, dst in zip(recent, recent[1:]):
+                if src == recent[-1]:
+                    cost[dst] += 1.
             if len(allowed) > 1:
-                cost[dist < .1] += .55 + .45 * (1 - energy)
+                cost[dist < .1] = np.inf
             if style in ('flow', 'wave', 'stream'):
                 cross = heading[0] * steps[:, 1] - heading[1] * steps[:, 0]
                 cost += .12 * np.abs(cross)
             idx = int(allowed[np.argmin(cost[allowed])])
         pos = cells[idx]
+        recent = recent[-7:] + [idx]
         out.append(dict(Time=int(ms), X=int(pos[0]), Y=int(pos[1])))
         prev = pos.copy()
     return out
@@ -448,6 +498,9 @@ def export_chart(out: Path, title: str, artist: str, mapper: str, audio: bytes,
         difficulty_note='Generator scale only, not official stars or a guaranteed game rating.',
         config=cfg, difficulty_label=label, estimated_bpm=round(a['bpm'],3), manual_bpm=args.bpm,
         beat_offset_ms=args.beat_offset_ms, note_offset_ms=args.offset_ms,
+        vocal_analysis='off' if args.no_vocals else 'stem' if args.vocal_stem else 'mix',
+        vocal_stem=args.vocal_stem.name if args.vocal_stem else None,
+        vocal_events=len(a['vocal_times']), pitch_changes=int(np.count_nonzero(a['pitch_changes'])),
         seed=args.seed, duration_seconds=round(a['duration'],3), notes=len(notes),
         first_note_ms=int(t[0]), last_note_ms=int(t[-1]),
         average_nps=round(len(notes)/a['duration'],3), peak_one_second_nps=peak_nps,
@@ -478,9 +531,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--bpm',type=float,help='Override beat tracker with a constant BPM')
     p.add_argument('--beat-offset-ms',type=float,help='Beat-grid phase, only with --bpm; default 0')
     p.add_argument('--offset-ms',type=float,default=0,help='Shift notes only: positive = later, negative = earlier')
+    voice = p.add_mutually_exclusive_group()
+    voice.add_argument('--no-vocals', action='store_true', help='Skip vocal analysis')
+    voice.add_argument('--vocal-stem', type=Path, help='Time-aligned vocal track for analysis only')
     p.add_argument('--density',type=float,default=1,help='Density multiplier .25..2 (not a guaranteed NPS target)')
     p.add_argument('--max-nps',type=float,help='Limit frequency 0.5..60; also enforces minimum gap 1000/NPS ms')
-    p.add_argument('--seed',type=int,default=42,help='Nonnegative deterministic pattern seed')
+    p.add_argument('--seed',type=int,help='Reproduce a route with the nonnegative seed from report.json')
     p.add_argument('--title',help='Song title; defaults to input filename')
     p.add_argument('--artist',default='')
     p.add_argument('--mapper',default='Rhythia AutoMap')
@@ -490,7 +546,6 @@ def parser() -> argparse.ArgumentParser:
 
 
 def default_output_dir(audio: Path) -> Path:
-    """maps/<song name> next to this script; _2, _3... suffix if it already exists."""
     name = re.sub(r'[<>:"/\\|?*]', '_', audio.stem).strip(' .') or 'song'
     root = Path(__file__).resolve().parent / 'maps'
     out = root / name
@@ -504,9 +559,12 @@ def default_output_dir(audio: Path) -> Path:
 def main() -> int:
     p = parser(); args = p.parse_args()
     if not args.audio.is_file(): p.error('Audio file does not exist')
+    if args.vocal_stem and not args.vocal_stem.is_file(): p.error('Vocal stem does not exist')
     for name,lo,hi in [('difficulty',1,10),('density',.25,2),('max_nps',.5,60),('bpm',20,400)]:
         v = getattr(args,name)
         if v is not None and (not math.isfinite(v) or not lo<=v<=hi): p.error(f'{name} must be in {lo}..{hi}')
+    if args.seed is None:
+        args.seed = secrets.randbits(32)
     if args.seed<0: p.error('seed must be nonnegative')
     if not math.isfinite(args.offset_ms): p.error('offset-ms must be finite')
     if args.beat_offset_ms is not None and (args.bpm is None or not math.isfinite(args.beat_offset_ms)):
@@ -518,7 +576,8 @@ def main() -> int:
         print('Output folder: '+str(args.out),flush=True)
         print('Decoding and analyzing audio...',flush=True)
         y,audio = load_audio(args.audio)
-        a = analyze(y,args.bpm,args.beat_offset_ms)
+        stem = load_audio(args.vocal_stem)[0] if args.vocal_stem else None
+        a = analyze(y, args.bpm, args.beat_offset_ms, detect_vocals=not args.no_vocals, vocal_stem=stem)
         cfg = settings(args.difficulty,args.density,args.max_nps,args.style)
         stage('MAP 1: selecting note times')
         times = select_times(a,cfg,args.offset_ms)

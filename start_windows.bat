@@ -18,7 +18,7 @@ python -m venv .venv
 if errorlevel 1 goto failsetup
 goto install
 :checkdeps
-"%PYTHON%" -c "import librosa, numpy, soundfile, numba, soxr" >nul 2>&1
+"%PYTHON%" -c "import librosa, numpy, scipy, soundfile, numba, soxr" >nul 2>&1
 if not errorlevel 1 goto ready
 :install
 "%PYTHON%" -m pip install -r requirements.txt
@@ -37,8 +37,8 @@ echo     1 Beginner - very sparse notes, tiny steps
 echo     2 Easy     - beats only, short sweeps
 echo     3 Easy Plus - first off-beats, small steps
 echo     4 Normal   - steady beat map, wider movement
-echo     5 Normal Plus - regular 8ths, accent-driven movement
-echo     6 Hard     - 16th grid, faster cursor, occasional jumps
+echo     5 Normal Plus - regular 8ths and accented 16ths
+echo     6 Hard     - more 16ths, faster cursor, occasional jumps
 echo     7 Hard Plus - faster streams, sharper turns
 echo     8 Very Hard - dense streams, occasional bursts
 echo     9 Expert   - 32nd grid, very dense streams
@@ -48,6 +48,22 @@ set "DIFF="
 set /p "DIFF=Difficulty 1-10: "
 if defined DIFF set "DIFF=%DIFF:"=%"
 if not defined DIFF set "DIFF=5"
+echo.
+echo   Vocal analysis (the full song plays in both modes)
+echo     1 On  - follow vocal accents and pitch changes
+echo     2 Off - skip vocal analysis
+set "VOCAL_FLAG="
+:vocals
+set "VOCAL_MODE=1"
+set /p "VOCAL_MODE=Select 1 or 2 [1]: "
+if "%VOCAL_MODE:"=%"=="1" goto modechosen
+if "%VOCAL_MODE:"=%"=="2" (
+    set "VOCAL_FLAG=--no-vocals"
+    goto modechosen
+)
+echo Please enter 1 or 2.
+goto vocals
+:modechosen
 if not exist "%ROOT%" mkdir "%ROOT%"
 if not exist "%ROOT%" goto folderfail
 for %%F in ("%SONG%") do set "NAME=%%~nF"
@@ -66,7 +82,7 @@ echo.
 echo Output folder: "%OUT%"
 echo Generating, please wait. The folder will open when done.
 "%PYTHON%" -c "import sys,platform,struct,importlib.metadata as m; print('Python:',sys.version); print('Executable:',sys.executable); print('Platform:',platform.platform()); print('Bits:',struct.calcsize('P')*8); print({p:m.version(p) for p in ['numpy','librosa','numba','llvmlite','soundfile','soxr']})" > "%LOG%" 2>&1
-"%PYTHON%" -X faulthandler -u rhythia_automap.py "%SONG%" --difficulty "%DIFF%" --out "%OUT%" --preview >> "%LOG%" 2>&1
+"%PYTHON%" -X faulthandler -u rhythia_automap.py "%SONG%" --difficulty "%DIFF%" --out "%OUT%" --preview %VOCAL_FLAG% >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 echo. >> "%LOG%"
 echo Process exit code: %RC% >> "%LOG%"

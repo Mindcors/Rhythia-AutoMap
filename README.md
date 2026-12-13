@@ -7,10 +7,11 @@ Supports MP3, OGG, WAV, FLAC (FFmpeg enables M4A/AAC and other formats).
 ## Features
 
 - Automatic BPM detection and beat tracking (or set `--bpm` manually)
-- Beat-aligned notes with extra hits on detected accents, denser streams in active sections, and bursts driven by fast accents
+- Notes follow attacks in the bass, midrange and treble. Closely spaced accents produce streams, while sustained sounds keep a simpler pulse.
+- Vocal analysis picks up sung pitch changes and the rhythm of voiced syllables, including repeated syllables in rap.
 - Difficulty scale 1–10 (generator setting, not an official star rating)
 - Exports `map.rhm` (Rhythia), `map.sspm` (SSPM v2), and `ssqe_raw.txt`
-- Deterministic note placement via `--seed`
+- A fresh cursor path on each run, reproducible with `--seed`
 
 ## Installation
 
@@ -41,9 +42,27 @@ python rhythia_automap.py song.mp3 -d 8 --bpm 174 --preview --overwrite
 - `--style` — procedural cursor steering: `auto` (default), `flow`, `stream`, `jump`, `chaos`, `alternating`, `staircase`, `wave`, `burst`, `syncopated`, `mixed`
 - `--bpm`, `--beat-offset-ms` — override automatic beat tracking
 - `--offset-ms` — shift notes in time
+- `--no-vocals` — skip vocal analysis
+- `--vocal-stem vocals.wav` — analyze a separate vocal recording aligned to the song
 - `--density`, `--max-nps` — control note frequency
+- `--seed` — replay a path using the number saved in `report.json` with the same audio and settings
 - `--preview` — also export OGG with ticks at note times
 - `-o, --out` — custom output directory
+
+### Vocal timing
+
+Vocal analysis runs offline by default. It follows groups of harmonics in the mix.
+Lead instruments can resemble singing, and loud accompaniment can mask quiet vocals.
+If you have an isolated vocal track, use the same starting point and keep any leading silence.
+
+```bash
+python rhythia_automap.py song.mp3 -d 5 --vocal-stem vocals.wav --preview
+```
+
+The full song supplies the beat grid and exported audio. From difficulty 4,
+vocal accents can add notes between beats or reinforce nearby hits. Pitch changes
+also steer the cursor up or down within the movement limits. The report lists
+the analysis source, detected vocal events and pitch changes before note selection.
 
 ## Difficulty
 
@@ -56,8 +75,8 @@ jump range, and rhythmic grid. Fractional values (e.g. `6.5`) blend two levels.
 | 2 | Easy | Beats only, short sweeps, comfortable pace |
 | 3 | Easy Plus | First off-beats, two-note subdivisions, small steps |
 | 4 | Normal | Steady beat map with occasional 8th notes and wider movement |
-| 5 | Normal Plus | Regular 8ths and larger movement on stronger accents |
-| 6 | Hard | 16th-note grid unlocked, faster cursor, occasional jumps |
+| 5 | Normal Plus | Regular 8ths and accented 16ths, up to 10 notes per second |
+| 6 | Hard | More 16th notes, faster cursor, occasional jumps |
 | 7 | Hard Plus | Faster streams, sharper turns, and wider moves on strong accents |
 | 8 | Very Hard | Dense streams, occasional bursts, and faster cursor movement |
 | 9 | Expert | 32nd-note grid, very dense streams, and larger accent-driven moves |
@@ -67,9 +86,10 @@ Levels 9–10 are intentionally extreme and may be unplayable for most people.
 
 ### Styles
 
-`--style` changes procedural cursor steering without changing the difficulty scale.
-The generator does not use preset note sequences; movement responds to detected
-onsets, beat position, and audio energy while respecting speed and jump limits.
+The generator builds each path from the audio, difficulty, style and seed.
+It steers on each note using the local accents, loudness and beat position,
+and discourages repeating recent moves. There are no stored note sequences.
+Changing the seed varies the path while keeping the same musical timing.
 
 - `auto` — smooth procedural motion, with wider turns as difficulty and energy rise
 - `flow` — smoother motion and smaller steps
@@ -87,7 +107,9 @@ Example: an easy-but-jumpy map — `python rhythia_automap.py song.mp3 -d 3 --st
 
 ### Windows
 
-Run `start_windows.bat` or `run_diagnostic_windows.bat` for the interactive launcher. Both save a `run.log` in the output folder and generate a `preview.ogg` with audible ticks at note times.
+Run `start_windows.bat` or `run_diagnostic_windows.bat`. After choosing the difficulty, press Enter or type `1` to include vocal analysis. Type `2` to skip it. Both modes keep the full song in the map.
+
+Both launchers save a `run.log` in the output folder and generate a `preview.ogg` with audible ticks at note times.
 
 ## Disclaimer
 
