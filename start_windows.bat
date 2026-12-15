@@ -32,20 +32,21 @@ if not defined SONG goto badsong
 if not exist "%SONG%" goto badsong
 if exist "%SONG%\" goto badsong
 echo.
-echo   Difficulty table (generator scale, NOT official stars):
+echo   Rhythia AutoMap 1.4 - Auto style
+echo   Difficulty table (generator scale, separate from official stars)
 echo     1 Beginner - very sparse notes, tiny steps
 echo     2 Easy     - beats only, short sweeps
 echo     3 Easy Plus - first off-beats, small steps
 echo     4 Normal   - steady beat map, wider movement
-echo     5 Normal Plus - regular 8ths and accented 16ths
-echo     6 Hard     - more 16ths, faster cursor, occasional jumps
+echo     5 Normal Plus - recommended, wide moves and short runs up to 14 NPS
+echo     6 Hard     - more subdivisions, faster moves, up to 14 NPS
 echo     7 Hard Plus - faster streams, sharper turns
 echo     8 Very Hard - dense streams, occasional bursts
 echo     9 Expert   - 32nd grid, very dense streams
 echo    10 Extreme  - maximum timing density and movement
 echo.
 set "DIFF="
-set /p "DIFF=Difficulty 1-10: "
+set /p "DIFF=Difficulty 1-10 [5]: "
 if defined DIFF set "DIFF=%DIFF:"=%"
 if not defined DIFF set "DIFF=5"
 echo.
@@ -92,6 +93,7 @@ if not exist "%OUT%\map.sspm" goto failrun
 type "%LOG%"
 echo.
 echo Ready. Import "%OUT%\map.rhm" into Rhythia.
+echo Listen to preview.ogg and check timing and movement in report.json.
 start "" explorer.exe "%OUT%"
 pause
 exit /b 0

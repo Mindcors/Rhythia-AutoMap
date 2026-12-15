@@ -24,8 +24,11 @@ from scipy.signal import find_peaks
 import soundfile as sf
 
 from vocals import vocal_events
+from chart_metrics import chart_metrics, density_sections, note_array
+from movement import plan_path
+from rhythm import nearby_index, phrase_times, pulse_grid, song_sections, spaced_notes
 
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 SR, HOP = 22050, 128
 KEYS = dict(zip('QWEASDZXC', [(0,0),(1,0),(2,0),(0,1),(1,1),(2,1),(0,2),(1,2),(2,2)]))
 COVER = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
@@ -100,7 +103,7 @@ def load_audio(path: Path) -> tuple[np.ndarray, bytes]:
     return y, audio_bytes
 
 
-def onset_envelopes(y: np.ndarray, rms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def onset_envelopes(y: np.ndarray, rms: np.ndarray, *, include_bands: bool = False):
     spectrum = librosa.feature.melspectrogram(
         y=y, sr=SR, hop_length=HOP, n_fft=1024, n_mels=72, power=1.0, center=True)
     flux = np.maximum(spectrum[:, 2:] - spectrum[:, :-2], 0)
@@ -118,7 +121,12 @@ def onset_envelopes(y: np.ndarray, rms: np.ndarray) -> tuple[np.ndarray, np.ndar
     short_rms = librosa.feature.rms(y=y, frame_length=2 * HOP, hop_length=HOP)[0]
     env[short_rms <= .15 * rms] = 0.
     env[3:-3] *= rms[6:] >= .4 * rms[:-6]
-    return env, .75 * env + .25 * bass
+    beat_env = .75 * env + .25 * bass
+    if include_bands:
+        bands = np.stack((bass, mid, high))
+        bands[:, env == 0] = 0.
+        return env, beat_env, bands
+    return env, beat_env
 
 
 def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None, *,
@@ -126,7 +134,7 @@ def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None, *,
     stage('ANALYZE 1: RMS activity')
     rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=HOP)[0]
     stage('ANALYZE 2: multi-band spectral flux')
-    env, beat_env = onset_envelopes(y, rms)
+    env, beat_env, bands = onset_envelopes(y, rms, include_bands=True)
     frames = np.arange(len(env))
     ft = librosa.frames_to_time(frames, sr=SR, hop_length=HOP)
     duration = len(y) / SR
@@ -158,9 +166,13 @@ def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None, *,
         stage('ANALYZE 5: voiced syllables and pitch changes')
         source = y if vocal_stem is None else vocal_stem[:len(y)]
         vocal_times, vocal_scores, pitch_changes = vocal_events(source, SR, HOP)
-    return dict(env=env, rms=rms, frame_times=ft, beats=beats, onsets=onsets,
+    result = dict(env=env, rms=rms, bands=bands, frame_times=ft, beats=beats, onsets=onsets,
                 vocal_times=vocal_times, vocal_scores=vocal_scores, pitch_changes=pitch_changes,
-                bpm=tempo, duration=duration, track_id=track_id)
+                bpm=tempo, manual_grid=bpm is not None, grid_origin=(beat_offset_ms or 0.) / 1000,
+                duration=duration, track_id=track_id)
+    result['pulses'], result['tempo_regions'] = pulse_grid(result)
+    result['sections'] = song_sections(result)
+    return result
 
 
 PROFILES = [
@@ -206,7 +218,17 @@ def settings(difficulty: float, density: float, max_nps: float | None, style: st
         stream_subdivisions=int(p['stream']),
         burst_subdivisions=int(p['burst']),
         jump_weight=p['jw'], name=p['name'])
-    if style == 'flow':
+    if style == 'auto' and 4 <= difficulty < 8:
+        levels = [4, 5, 6, 7, 8]
+        def interpolate(values):
+            return float(np.interp(difficulty, levels, values))
+        cfg.update(
+            regular_nps=p['nps'],
+            max_nps=max_nps if max_nps is not None else interpolate([6, 14, 14, 16, 24]),
+            speed=interpolate([10, 16, 20, 28, 44]),
+            max_jump=interpolate([1.4, math.sqrt(5), 2.4, 2.4, 2.6]),
+            burst_pairs=round(interpolate([1, 3, 5, 8, 16])))
+    elif style == 'flow':
         cfg.update(jump_weight=0., stream_subdivisions=0, burst_subdivisions=0,
                    subdivisions=min(cfg['subdivisions'], 2), max_jump=min(cfg['max_jump'], 1.5))
     elif style == 'stream':
@@ -232,34 +254,13 @@ def settings(difficulty: float, density: float, max_nps: float | None, style: st
     return cfg
 
 
-def spaced_notes(candidates: dict[int, float], min_gap: int) -> list[int]:
-    times = sorted(candidates)
-    best = [0.]
-    previous = []
-    for i, ms in enumerate(times):
-        count = bisect.bisect_right(times, ms - min_gap, 0, i)
-        previous.append(count)
-        best.append(max(best[i], best[count] + candidates[ms]))
-
-    chosen = []
-    i = len(times)
-    while i:
-        if best[i] > best[i - 1]:
-            chosen.append(times[i - 1])
-            i = previous[i - 1]
-        else:
-            i -= 1
-    return chosen[::-1]
-
-
-def nearby_index(times, t: float, tolerance: float) -> int | None:
-    i = bisect.bisect_left(times, t)
-    if i and (i == len(times) or t - times[i-1] <= times[i] - t):
-        i -= 1
-    return i if i < len(times) and abs(times[i] - t) <= tolerance else None
+def uses_phrase_timing(a: dict, cfg: dict) -> bool:
+    return 'regular_nps' in cfg and len(a.get('pulses', ())) >= 2 and cfg['density'] > .5
 
 
 def select_times(a: dict, cfg: dict, shift_ms: float) -> list[int]:
+    if uses_phrase_timing(a, cfg):
+        return phrase_times(a, cfg, shift_ms)
     ft, env, rms = a['frame_times'], a['env'], a['rms']
     beats = np.asarray(a['beats'], dtype=float)
     onsets = np.asarray(a['onsets'], dtype=float)
@@ -346,6 +347,8 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
     identity = f"{track}/{cfg['difficulty']:g}/{style}".encode()
     variation = int.from_bytes(hashlib.blake2b(identity, digest_size=8).digest(), 'little')
     rng = np.random.default_rng([seed, variation])
+    if style == 'auto' and cfg['difficulty'] >= 4:
+        return plan_path(times, cfg, rng, analysis or {}, note_offset_ms)
     cells = np.array(list(KEYS.values()), dtype=float)
     prev = np.array([1., 1.])
     angle = rng.uniform(-math.pi, math.pi)
@@ -493,19 +496,28 @@ def export_chart(out: Path, title: str, artist: str, mapper: str, audio: bytes,
     gaps = np.diff([n['Time'] for n in notes])/1000
     distances = np.linalg.norm(np.diff([[n['X'],n['Y']] for n in notes],axis=0),axis=1) if len(notes)>1 else np.array([])
     t = np.array([n['Time'] for n in notes])
-    peak_nps = max(int(np.searchsorted(t,ms+1000,side='left')-i) for i,ms in enumerate(t))
+    quality = chart_metrics(note_array(notes), a['duration'])
+    regions = a.get('tempo_regions', [])
+    bpm = a['bpm']
+    if uses_phrase_timing(a, cfg) and regions:
+        bpm = max(regions, key=lambda r: r['end_s'] - r['start_s'])['bpm']
     report = dict(generator='rhythia-automap/'+VERSION, input=args.audio.name,
         difficulty_note='Generator scale only, not official stars or a guaranteed game rating.',
-        config=cfg, difficulty_label=label, estimated_bpm=round(a['bpm'],3), manual_bpm=args.bpm,
+        config=cfg, difficulty_label=label, estimated_bpm=round(bpm, 3), manual_bpm=args.bpm,
+        phrase_timing=uses_phrase_timing(a, cfg), beat_grid_bpm=round(a['bpm'], 3),
         beat_offset_ms=args.beat_offset_ms, note_offset_ms=args.offset_ms,
         vocal_analysis='off' if args.no_vocals else 'stem' if args.vocal_stem else 'mix',
         vocal_stem=args.vocal_stem.name if args.vocal_stem else None,
         vocal_events=len(a['vocal_times']), pitch_changes=int(np.count_nonzero(a['pitch_changes'])),
         seed=args.seed, duration_seconds=round(a['duration'],3), notes=len(notes),
         first_note_ms=int(t[0]), last_note_ms=int(t[-1]),
-        average_nps=round(len(notes)/a['duration'],3), peak_one_second_nps=peak_nps,
+        average_nps=round(quality['average_nps'], 3), peak_one_second_nps=quality['peak_one_second_nps'],
         min_gap_ms=int(round(gaps.min()*1000)) if len(gaps) else None,
         max_cursor_speed_cells_per_second=round(float(np.max(distances/gaps)),3) if len(gaps) else 0,
+        quality=quality,
+        density_sections=density_sections(t, a['duration']),
+        tempo_regions=regions,
+        musical_sections=a.get('sections', []),
         tested_in_game=False)
     paths[4].write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     return report
@@ -598,7 +610,7 @@ def main() -> int:
         with zipfile.ZipFile(args.out/'map.rhm') as archive:
             bad = archive.testzip()
             if bad: raise OSError('RHM verification failed: '+bad)
-        print(f'Done: {args.out} | BPM ~{a["bpm"]:.1f} | {len(notes)} notes | peak {report["peak_one_second_nps"]} NPS')
+        print(f'Done: {args.out} | BPM ~{report["estimated_bpm"]:.1f} | {len(notes)} notes | peak {report["peak_one_second_nps"]} NPS')
         for filename in expected:
             path = args.out / filename
             print(f'SAVED: {path} ({path.stat().st_size} bytes)')
