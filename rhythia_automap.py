@@ -26,9 +26,10 @@ import soundfile as sf
 from vocals import vocal_events
 from chart_metrics import chart_metrics, density_sections, note_array
 from movement import plan_path
-from rhythm import nearby_index, phrase_times, pulse_grid, song_sections, spaced_notes
+from rhythm import (attack_lead_ms, nearby_index, phrase_times, pulse_grid,
+                    song_sections, spaced_notes, steady_beats)
 
-VERSION = '1.4.0'
+VERSION = '1.5.0'
 SR, HOP = 22050, 128
 KEYS = dict(zip('QWEASDZXC', [(0,0),(1,0),(2,0),(0,1),(1,1),(2,1),(0,2),(1,2),(2,2)]))
 COVER = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
@@ -66,18 +67,37 @@ def write_ogg_blocks(target, data: np.ndarray, sr: int) -> None:
             stream.write(block)
 
 
-def load_audio(path: Path) -> tuple[np.ndarray, bytes]:
+def find_ffmpeg() -> str | None:
+    executable = shutil.which('ffmpeg')
+    if executable:
+        return executable
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        return get_ffmpeg_exe()
+    except (ImportError, RuntimeError):
+        return None
+
+
+def embedded_ogg(path: Path) -> bytes:
+    if path.suffix.lower() == '.ogg':
+        try:
+            info = sf.info(str(path))
+        except RuntimeError:
+            info = None
+        if info and info.format == 'OGG' and info.subtype == 'VORBIS' and info.channels <= 2:
+            stage('DECODE 1: using original OGG Vorbis audio')
+            return path.read_bytes()
+
     with tempfile.TemporaryDirectory(prefix='rhythia_') as tmp:
         target = Path(tmp) / 'audio.ogg'
-        ffmpeg = shutil.which('ffmpeg')
+        ffmpeg = find_ffmpeg()
         if ffmpeg:
-            stage('DECODE 1: FFmpeg -> temporary OGG')
+            stage(f'DECODE 1: FFmpeg ({ffmpeg}) -> temporary OGG')
             proc = subprocess.run([ffmpeg, '-v', 'error', '-nostdin', '-y', '-i',
                 str(path.resolve()), '-vn', '-c:a', 'libvorbis', '-q:a', '5',
-                str(target)], capture_output=True, text=True)
+                str(target)], capture_output=True, encoding='utf-8', errors='replace')
             if proc.returncode:
                 raise ValueError('FFmpeg could not decode input: ' + proc.stderr[-1000:])
-            audio_bytes = target.read_bytes()
         else:
             try:
                 stage('DECODE 1: soundfile/libsndfile reads input (FFmpeg not found)')
@@ -86,11 +106,15 @@ def load_audio(path: Path) -> tuple[np.ndarray, bytes]:
                     data = data.mean(axis=1, keepdims=True)
                 stage(f'DECODE 2: input read, {sr} Hz, {data.shape}; encoding OGG in {AUDIO_BLOCK_FRAMES}-frame blocks')
                 write_ogg_blocks(str(target), data, sr)
-                audio_bytes = target.read_bytes()
             except Exception as exc:
                 raise ValueError('Cannot decode/encode audio. Install FFmpeg for M4A/AAC/other formats. ' + str(exc)) from exc
-        stage('DECODE 3: reading embedded OGG with soundfile')
-        data, sr = read_audio_blocks(io.BytesIO(audio_bytes))
+        return target.read_bytes()
+
+
+def load_audio(path: Path) -> tuple[np.ndarray, bytes]:
+    audio_bytes = embedded_ogg(path)
+    stage('DECODE 3: reading embedded OGG with soundfile')
+    data, sr = read_audio_blocks(io.BytesIO(audio_bytes))
     y = data.mean(axis=1)
     if sr != SR:
         stage(f'DECODE 4: resampling {sr} -> {SR} Hz')
@@ -172,6 +196,7 @@ def analyze(y: np.ndarray, bpm: float | None, beat_offset_ms: float | None, *,
                 duration=duration, track_id=track_id)
     result['pulses'], result['tempo_regions'] = pulse_grid(result)
     result['sections'] = song_sections(result)
+    result['attack_lead_ms'] = attack_lead_ms(result)
     return result
 
 
@@ -218,16 +243,16 @@ def settings(difficulty: float, density: float, max_nps: float | None, style: st
         stream_subdivisions=int(p['stream']),
         burst_subdivisions=int(p['burst']),
         jump_weight=p['jw'], name=p['name'])
-    if style == 'auto' and 4 <= difficulty < 8:
-        levels = [4, 5, 6, 7, 8]
+    if style == 'auto' and difficulty >= 4:
+        levels = [4, 5, 6, 7, 8, 9, 10]
         def interpolate(values):
             return float(np.interp(difficulty, levels, values))
         cfg.update(
             regular_nps=p['nps'],
-            max_nps=max_nps if max_nps is not None else interpolate([6, 14, 14, 16, 24]),
-            speed=interpolate([10, 16, 20, 28, 44]),
-            max_jump=interpolate([1.4, math.sqrt(5), 2.4, 2.4, 2.6]),
-            burst_pairs=round(interpolate([1, 3, 5, 8, 16])))
+            max_nps=max_nps if max_nps is not None else interpolate([6, 14, 14, 16, 24, 36, 48]),
+            speed=interpolate([10, 16, 20, 28, 44, 70, 110]),
+            max_jump=interpolate([2., math.sqrt(5), 2.4, 2.4, 2.6, 2.8, 2.85]),
+            burst_pairs=round(interpolate([1, 3, 5, 8, 16, 32, 64])))
     elif style == 'flow':
         cfg.update(jump_weight=0., stream_subdivisions=0, burst_subdivisions=0,
                    subdivisions=min(cfg['subdivisions'], 2), max_jump=min(cfg['max_jump'], 1.5))
@@ -258,11 +283,21 @@ def uses_phrase_timing(a: dict, cfg: dict) -> bool:
     return 'regular_nps' in cfg and len(a.get('pulses', ())) >= 2 and cfg['density'] > .5
 
 
-def select_times(a: dict, cfg: dict, shift_ms: float) -> list[int]:
+def timing_lead(a: dict, cfg: dict) -> int:
+    if cfg.get('style', 'auto') != 'auto' or a.get('manual_grid'):
+        return 0
+    return a.get('attack_lead_ms', 0)
+
+
+def select_times(a: dict, cfg: dict, shift_ms: float, *, seed: int | None = None) -> list[int]:
+    rng = np.random.default_rng(seed)
+    shift_ms -= timing_lead(a, cfg)
     if uses_phrase_timing(a, cfg):
-        return phrase_times(a, cfg, shift_ms)
+        return phrase_times(a, cfg, shift_ms, rng)
     ft, env, rms = a['frame_times'], a['env'], a['rms']
     beats = np.asarray(a['beats'], dtype=float)
+    if cfg['style'] == 'auto' and not a.get('manual_grid'):
+        beats = steady_beats(beats, a.get('pulses', ()))
     onsets = np.asarray(a['onsets'], dtype=float)
     activity_floor = max(1e-5, float(rms.max()) * .035)
     stream_floor = max(float(np.percentile(rms, 65)), float(rms.max()) * .18) * .5
@@ -299,7 +334,7 @@ def select_times(a: dict, cfg: dict, shift_ms: float) -> list[int]:
             on_beat = aligned and j % division == 0
             if on_beat and (i + j // division) % stride:
                 continue
-            threshold = cfg['onset_threshold']
+            threshold = cfg['onset_threshold'] * rng.uniform(.86, 1.14)
             if aligned:
                 threshold *= .60 if stream else .75
             elif cfg['difficulty'] < 4:
@@ -347,7 +382,8 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
     identity = f"{track}/{cfg['difficulty']:g}/{style}".encode()
     variation = int.from_bytes(hashlib.blake2b(identity, digest_size=8).digest(), 'little')
     rng = np.random.default_rng([seed, variation])
-    if style == 'auto' and cfg['difficulty'] >= 4:
+    if style == 'auto':
+        note_offset_ms -= timing_lead(analysis or {}, cfg)
         return plan_path(times, cfg, rng, analysis or {}, note_offset_ms)
     cells = np.array(list(KEYS.values()), dtype=float)
     prev = np.array([1., 1.])
@@ -408,7 +444,7 @@ def place_notes(times: list[int], cfg: dict, seed: int, analysis: dict | None = 
             turn = float(rng.uniform(-math.pi, math.pi))
         elif style == 'syncopated':
             turn += (.65 if on_beat < .35 else -.25) * (1 if onset_energy >= loudness else -1)
-        elif style in ('auto', 'mixed') and cfg['difficulty'] >= 7:
+        elif style == 'mixed' and cfg['difficulty'] >= 7:
             turn *= 1 + .35 * energy
         angle = math.atan2(heading[1], heading[0]) + turn
         heading = np.array([math.cos(angle), math.sin(angle)])
@@ -470,10 +506,14 @@ def write_sspm(path: Path, meta: dict, audio: bytes) -> None:
     path.write_bytes(header+pointers+metadata+b''.join(chunks))
 
 
+def difficulty_slot(difficulty: float) -> int:
+    return bisect.bisect_right((3, 5, 7, 9), difficulty) + 1
+
+
 def export_chart(out: Path, title: str, artist: str, mapper: str, audio: bytes,
                  notes: list[dict], a: dict, cfg: dict, args: argparse.Namespace) -> dict:
     label = f'Auto {cfg["name"]} {cfg["difficulty"]:g}'
-    slot = 1 if cfg['difficulty']<3 else 2 if cfg['difficulty']<5 else 3 if cfg['difficulty']<7 else 4 if cfg['difficulty']<9 else 5
+    slot = difficulty_slot(cfg['difficulty'])
     identity = hashlib.sha256(audio+json.dumps(notes,sort_keys=True).encode()).hexdigest()[:24]
     meta = dict(OnlineId=None, OnlineStatus=None, LegacyId='automap_'+identity,
         SongName=f'{artist} - {title}' if artist else title,
@@ -505,6 +545,7 @@ def export_chart(out: Path, title: str, artist: str, mapper: str, audio: bytes,
         difficulty_note='Generator scale only, not official stars or a guaranteed game rating.',
         config=cfg, difficulty_label=label, estimated_bpm=round(bpm, 3), manual_bpm=args.bpm,
         phrase_timing=uses_phrase_timing(a, cfg), beat_grid_bpm=round(a['bpm'], 3),
+        attack_lead_ms=timing_lead(a, cfg),
         beat_offset_ms=args.beat_offset_ms, note_offset_ms=args.offset_ms,
         vocal_analysis='off' if args.no_vocals else 'stem' if args.vocal_stem else 'mix',
         vocal_stem=args.vocal_stem.name if args.vocal_stem else None,
@@ -548,7 +589,7 @@ def parser() -> argparse.ArgumentParser:
     voice.add_argument('--vocal-stem', type=Path, help='Time-aligned vocal track for analysis only')
     p.add_argument('--density',type=float,default=1,help='Density multiplier .25..2 (not a guaranteed NPS target)')
     p.add_argument('--max-nps',type=float,help='Limit frequency 0.5..60; also enforces minimum gap 1000/NPS ms')
-    p.add_argument('--seed',type=int,help='Reproduce a route with the nonnegative seed from report.json')
+    p.add_argument('--seed',type=int,help='Repeat timing and movement with the nonnegative seed from report.json')
     p.add_argument('--title',help='Song title; defaults to input filename')
     p.add_argument('--artist',default='')
     p.add_argument('--mapper',default='Rhythia AutoMap')
@@ -592,7 +633,7 @@ def main() -> int:
         a = analyze(y, args.bpm, args.beat_offset_ms, detect_vocals=not args.no_vocals, vocal_stem=stem)
         cfg = settings(args.difficulty,args.density,args.max_nps,args.style)
         stage('MAP 1: selecting note times')
-        times = select_times(a,cfg,args.offset_ms)
+        times = select_times(a,cfg,args.offset_ms,seed=args.seed)
         if not times: raise ValueError('No active notes found. Check BPM, offsets or audio volume.')
         stage('MAP 2: placing notes')
         notes = place_notes(times,cfg,args.seed,a,args.offset_ms)
@@ -611,6 +652,7 @@ def main() -> int:
             bad = archive.testzip()
             if bad: raise OSError('RHM verification failed: '+bad)
         print(f'Done: {args.out} | BPM ~{report["estimated_bpm"]:.1f} | {len(notes)} notes | peak {report["peak_one_second_nps"]} NPS')
+        print(f'Seed: {args.seed} (saved in report.json)')
         for filename in expected:
             path = args.out / filename
             print(f'SAVED: {path} ({path.stat().st_size} bytes)')

@@ -12,6 +12,7 @@ DISTANCE = np.linalg.norm(STEP, axis=2)
 SHORT_DIAGONAL = np.sum(STEP**2, axis=2) == 2
 CORNER = np.all(CELLS != 1, axis=1)
 CENTER = 4
+RUN_PREFIX = 11
 CROSS = (STEP[:, :, None, 0] * STEP[None, :, :, 1] -
          STEP[:, :, None, 1] * STEP[None, :, :, 0])
 DOT = np.sum(STEP[:, :, None, :] * STEP[None, :, :, :], axis=3)
@@ -62,12 +63,50 @@ def _phrases(times, pulses):
         start = end
 
 
-def _reprise(motifs, key, sound, previous, limit, rng):
-    if key not in motifs or rng.random() > .74:
-        return None
-    original, path = motifs[key]
-    if np.mean(np.abs(original - sound)) > .12:
-        return None
+def _recurring_phrases(times, spans, energy, pitch, color, analysis, rng):
+    ft = analysis.get('frame_times', ())
+    if len(ft) < 2:
+        return {}
+    env = analysis['env']
+    if np.ptp(env) < .1:
+        return {}
+    peaks = maximum_filter1d(env, 5) / max(np.percentile(env, 98), .1)
+    attacks = np.interp(times, ft, peaks)
+    between = np.interp((times[:-1] + times[1:]) / 2, ft, peaks)
+    sound = np.column_stack((2 * energy, pitch, color, attacks, np.r_[between, 0.]))
+    separation = min(12., (times[-1] - times[0]) / 5)
+    groups = {}
+    matches = []
+    for start, end in spans:
+        if end - start < 6 or np.max(attacks[start:end]) < .25:
+            continue
+        rhythm = tuple(np.rint(np.diff(times[start:end]) / .015).astype(int))
+        groups.setdefault(rhythm, []).append(start)
+
+    for rhythm, starts in groups.items():
+        if len(starts) < 2:
+            continue
+        signatures = np.stack([sound[i:i+len(rhythm)+1] for i in starts])
+        signatures[:, -1, -1] = 0.
+        before = np.searchsorted(times[starts], times[starts] - separation, side='right')
+        for i in np.flatnonzero(before):
+            errors = np.mean(abs(signatures[:before[i]] - signatures[i]), axis=(1, 2))
+            j = int(np.argmin(errors))
+            if errors[j] < .09:
+                matches.append((errors[j] + rng.uniform(0., .02), starts[i], starts[j]))
+
+    returns = {}
+    budget = rng.integers(2, 4)
+    for _, start, previous in sorted(matches):
+        if any(abs(times[start] - times[k]) < separation for k in returns):
+            continue
+        returns[start] = previous
+        if len(returns) == budget:
+            break
+    return returns
+
+
+def _reprise(path, previous, limit, rng):
     options = SYMMETRIES[1:, path]
     distance = DISTANCE[previous, options[:, 0]]
     viable = options[(distance <= limit + 1e-8) & (distance > 0)]
@@ -75,25 +114,26 @@ def _reprise(motifs, key, sound, previous, limit, rng):
 
 
 def _preferences(gaps, energy, cfg, rng):
-    wide = np.zeros(len(gaps), dtype=bool)
-    hold = np.zeros(len(gaps), dtype=bool)
-    for i in range(0, len(gaps), 4):
-        drive = np.mean(energy[i:i+4])
-        wide[i:i+4] = rng.random() < np.clip(.02 + .90 * drive, .20, .94)
-    fast = gaps < FAST_GAP_MS
-    wide |= np.r_[fast[1:], False] | np.r_[False, fast[:-1]]
-    wide &= (gaps >= 130) & (cfg['max_jump'] >= 2.)
-    for i in range(1, len(gaps)):
-        if gaps[i] >= 150 and not hold[i-1] and rng.random() < .20 * (1 - energy[i]):
-            hold[i] = True
-    return wide, hold
+    difficulty = cfg['difficulty']
+    quick = np.interp(difficulty, [5, 6, 7, 8, 9, 10], [115, 100, 76, 62, 54, 45])
+    fast = gaps < quick
+    ramp = np.interp(difficulty, [7, 9], [.38, .55])
+    room = np.clip((gaps / quick - 1.) / ramp, 0., 1.)
+    chance = room * np.clip(np.interp(difficulty, [5, 7], [.11, .18]) + .78 * energy, .25, .92)
+    chance *= np.interp(difficulty, [4, 5], [.45, 1.])
+    groups = np.cumsum(rng.integers(3, 8, len(gaps) // 3 + 1))
+    rolls = rng.random(len(groups))[np.searchsorted(groups, np.arange(len(gaps)), side='right')]
+    wide = (rolls < chance) & (cfg['max_jump'] >= 2.)
+    hold = (difficulty >= 3) & (gaps >= 1.3 * quick) & (rng.random(len(gaps)) < .018 + .16 * (1 - energy))
+    hold[1:] &= ~hold[:-1]
+    return wide, hold, fast
 
 
-def _plan(history, gaps, energy, pitch, limit, wide, hold, target, rng):
-    beam = np.array([history], dtype=int)
+def _plan(history, fast, energy, pitch, limit, wide, hold, visits, target, rng):
+    beam = np.array([history], dtype=np.uint8)
     costs = np.zeros(1)
-    noise = rng.normal(0., .23, (len(gaps), 9, 9))
-    for i, dt in enumerate(gaps):
+    noise = rng.normal(0., .23, (len(fast), 9, 9))
+    for i, quick in enumerate(fast):
         prev = beam[:, -1]
         before = beam[:, -2]
         if hold[i]:
@@ -104,11 +144,13 @@ def _plan(history, gaps, energy, pitch, limit, wide, hold, target, rng):
             desired = 1.
         score = 1.15 * np.abs(DISTANCE - desired) + noise[i]
         score += .90 * pitch[i] * STEP[:, :, 1]
-        score += .95 * SHORT_DIAGONAL
-        score[:, CENTER] += .23
+        score += .24 * SHORT_DIAGONAL
+        score[:, CENTER] += .38 if quick else .23
         score[:, CORNER] -= .065
-        if dt < FAST_GAP_MS and limit[i] >= 1:
-            score[DISTANCE != 1.] = np.inf
+        if quick and limit[i] >= 1:
+            score[(DISTANCE == 0) | (DISTANCE >= 2)] = np.inf
+            if limit[i] < 2:
+                score[SHORT_DIAGONAL] = np.inf
         score[DISTANCE > limit[i] + 1e-8] = np.inf
         if target is not None:
             score[:, target[i]] -= 2.8 if i < len(target) - 1 else 1.65
@@ -117,19 +159,25 @@ def _plan(history, gaps, energy, pitch, limit, wide, hold, target, rng):
         last = CROSS[beam[:, -3], before, prev]
         change = turns * last[:, None] < 0
         total = costs[:, None] + score[prev]
-        total += change * (1.1 if dt < FAST_GAP_MS else .16)
-        total += REVERSE[before, prev] * (2.5 if dt < 140 else .67)
-        if beam.shape[1] >= 8:
-            repeat = np.all(beam[:, -7:-4] == beam[:, -3:], axis=1)
-            total[repeat, beam[repeat, -4]] += 1.4
+        total += change * (1.1 if quick else .16)
+        total += REVERSE[before, prev] * (2.5 if quick else .67)
+        for period in (4, 8):
+            if beam.shape[1] >= 2 * period:
+                repeat = np.all(beam[:, 1-2*period:-period] == beam[:, 1-period:], axis=1)
+                total[repeat, beam[repeat, -period]] += 1.4
+        if visits and target is None:
+            for row, prefix in enumerate(beam[:, -RUN_PREFIX:]):
+                penalty = visits.get(prefix.tobytes())
+                if penalty is not None:
+                    total[row] += penalty
         if len(history) == 3 and i == 0:
             total = noise[i, CENTER][None, :] - .28 * CORNER
         width = min(10, int(np.isfinite(total).sum()))
         best = np.argpartition(total.ravel(), width - 1)[:width]
         parent, dest = np.divmod(best, 9)
         costs = total[parent, dest]
-        beam = np.column_stack((beam[parent], dest))
-    return beam[np.argmin(costs), -len(gaps):]
+        beam = np.column_stack((beam[parent], dest.astype(np.uint8)))
+    return beam[np.argmin(costs), -len(fast):]
 
 
 def plan_path(times_ms, cfg, rng, analysis, offset_ms):
@@ -139,21 +187,26 @@ def plan_path(times_ms, cfg, rng, analysis, offset_ms):
     gaps = np.diff(times_ms, prepend=times_ms[0] - 1000)
     limit = np.minimum(cfg['max_jump'], gaps * cfg['speed'] / 1000)
     energy, pitch, color = _music(times, analysis)
-    wide, hold = _preferences(gaps, energy, cfg, rng)
+    wide, hold, fast = _preferences(gaps, energy, cfg, rng)
     route = []
-    motifs = {}
-    pulses = analysis.get('pulses', ())
-    subdivision = np.median(np.diff(pulses)) * 1000 / 8 if len(pulses) >= 2 else 20.
-    for start, end in _phrases(times, pulses):
+    visits = {}
+    spans = list(_phrases(times, analysis.get('pulses', ())))
+    returns = _recurring_phrases(times, spans, energy, pitch, color, analysis, rng)
+    for start, end in spans:
         sl = slice(start, end)
-        key = tuple(np.rint(gaps[start+1:end] / subdivision).astype(int))
-        sound = np.column_stack((energy[sl], color[sl]))
-        memory = [CENTER] * 3 if not route else route[-8:]
-        target = _reprise(motifs, key, sound, memory[-1], limit[start], rng)
-        path = _plan(memory, gaps[sl], energy[sl], pitch[sl], limit[sl],
-                     wide[sl], hold[sl], target, rng)
-        if target is None:
-            motifs[key] = (sound, path)
-        route.extend(path.tolist())
+        memory = [CENTER] * 3 if not route else route[-16:]
+        target = None
+        if start in returns:
+            source = returns[start]
+            target = _reprise(route[source:source+end-start], memory[-1], limit[start], rng)
+        path = _plan(memory, fast[sl], energy[sl], pitch[sl], limit[sl],
+                     wide[sl], hold[sl], visits, target, rng)
+        for cell in path.tolist():
+            if len(route) >= RUN_PREFIX:
+                key = bytes(route[-RUN_PREFIX:])
+                if key not in visits:
+                    visits[key] = np.zeros(9)
+                visits[key][cell] += .65
+            route.append(cell)
     return [dict(Time=int(t), X=int(CELLS[k, 0]), Y=int(CELLS[k, 1]))
             for t, k in zip(times_ms, route)]

@@ -24,7 +24,47 @@ def rhm(points, audio=b'ogg', slot=3):
     return result.getvalue()
 
 
+def sspm_v1(audio=b''):
+    header = b'SS+m\x01\0\0\0id\nTitle\nMapper\n' + struct.pack('<IIB', 500, 3, 4)
+    cover = b'\x01' + struct.pack('<Q', 3) + b'png'
+    song = b'\x01' + struct.pack('<Q', len(audio)) + audio if audio else b'\0'
+    markers = (struct.pack('<IBBB', 450, 0, 0, 2)
+               + struct.pack('<IBff', 100, 1, .5, -.5)
+               + struct.pack('<IBBB', 100, 0, 1, 0))
+    return header + cover + song + markers
+
+
 class BenchmarkTests(unittest.TestCase):
+    def test_sspm_v1_sorts_notes_stably_and_checks_chunk_lengths(self):
+        data = sspm_v1(b'\0\0\xff\xfbmp3')
+        slot, points, audio = benchmark.read_chart(data)
+        self.assertEqual((slot, audio), (4, b'\xff\xfbmp3'))
+        np.testing.assert_array_equal(points, [[100, .5, -.5], [100, 1, 0], [450, 0, 2]])
+        for invalid in [data[:-1], data[:28], data + b'!']:
+            with self.assertRaises(ValueError):
+                benchmark.read_chart(invalid)
+
+    def test_directory_can_compare_other_difficulties_and_skip_missing_audio(self):
+        samples = io.BytesIO()
+        sf.write(samples, np.zeros(8000), 8000, format='WAV')
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder/'v1.sspm').write_bytes(sspm_v1(samples.getvalue()))
+            (folder/'missing.sspm').write_bytes(sspm_v1())
+            (folder/'other.sspm').write_bytes(rhm([(0, 1, 1)], slot=3))
+            (folder/'sub').mkdir()
+            (folder/'sub'/'test.RHM').write_bytes(rhm([(10, 0, 0)], samples.getvalue(), 4))
+            skipped = []
+            split = benchmark.split_collection(folder, slot=4, skipped=skipped)
+        self.assertEqual(split, {'tune': ['sub/test.RHM', 'v1.sspm'], 'control': []})
+        self.assertEqual(skipped, ['missing.sspm'])
+
+    def test_density_error_counts_rests_and_partial_final_window(self):
+        ref = np.array([[0, 0, 0], [200, 1, 0], [8500, 2, 0]])
+        gen = np.array([[0, 0, 0], [200, 1, 0], [4000, 1, 1]])
+        metrics = benchmark.compare(ref, gen, 9.)['generated']
+        self.assertAlmostEqual(metrics['density_mae_4s'], 2 / 9)
+
     def test_sspm_roundtrip(self):
         meta = dict(LegacyId='auto', Title='test', SongName='track', Mappers=['Auto'],
                     Duration=3000, Difficulty=3, CustomDifficultyName='test chart',

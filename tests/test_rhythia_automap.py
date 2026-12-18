@@ -5,8 +5,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
+import imageio_ffmpeg
 import numpy as np
 import soundfile as sf
 
@@ -146,6 +148,46 @@ class GenerationTests(unittest.TestCase):
                 limit = min(cfg['max_jump'], cfg['speed'] * .065)
                 for a, b in zip(notes, notes[1:]):
                     self.assertLessEqual(math.hypot(b['X'] - a['X'], b['Y'] - a['Y']), limit)
+
+    def test_mp4_audio_named_mp3_without_system_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'трек long-name.mp3'
+            subprocess.run([
+                imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-nostdin',
+                '-f', 'lavfi', '-i', 'sine=duration=2', '-c:a', 'aac',
+                '-movflags', '+dash', '-f', 'mp4', str(source),
+            ], check=True, timeout=30)
+            with patch.object(automap.shutil, 'which', return_value=None):
+                samples, audio = automap.load_audio(source)
+
+            self.assertTrue(audio.startswith(b'OggS'))
+            self.assertAlmostEqual(len(samples) / automap.SR, 2, delta=.05)
+
+    def test_fresh_runs_and_replay_from_the_exported_audio(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'source.wav'
+            sf.write(source, self.pulses(np.arange(.2, 8, .125), 8.1), automap.SR)
+
+            def generate(name, audio, *options):
+                out = root / name
+                args = ['automap', str(audio), '-o', str(out), '--bpm', '120',
+                        '--beat-offset-ms', '200', '--no-vocals', *options]
+                with patch.object(sys, 'argv', args):
+                    self.assertEqual(automap.main(), 0)
+                report = json.loads((out / 'report.json').read_text(encoding='utf-8'))
+                with zipfile.ZipFile(out / 'map.rhm') as archive:
+                    return report['seed'], json.loads(archive.read('map'))['Notes']
+
+            with patch.object(automap.secrets, 'randbits', side_effect=[13, 22]):
+                first = generate('a', source)
+                other = generate('b', source)
+                saved = root / 'a' / 'audio.ogg'
+                replay = generate('replay', saved, '--seed', str(first[0]))
+            self.assertEqual((first[0], other[0]), (13, 22))
+            self.assertNotEqual(first[1], other[1])
+            self.assertEqual(first, replay)
+            self.assertEqual(saved.read_bytes(), (root / 'replay' / 'audio.ogg').read_bytes())
 
     def test_cli_exports_map_and_preview(self):
         with tempfile.TemporaryDirectory() as folder:
